@@ -445,6 +445,7 @@ T = [
      "The computer is on Wi‑Fi — remote power-on needs a cable or a smart plug"),
     ("Tarmoq kartasi aniqlanmadi", "Сетевая карта не определена", "Network adapter not detected"),
     ("Kompyuter allaqachon yoniq", "Компьютер уже включён", "The computer is already on"),
+    ("Kompyuter oflayn — buyruq yuborilmadi", "Компьютер офлайн — команда не отправлена", "The computer is offline — command not sent"),
     ("Ofisda yoniq kompyuter (agent 2.0) topilmadi — yoqish signalini yuboradigan kompyuter yo'q",
      "В офисе нет включённого компьютера (агент 2.0) — некому отправить сигнал включения",
      "No powered-on computer (agent 2.0) in the office — nothing can send the wake signal"),

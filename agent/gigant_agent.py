@@ -745,6 +745,156 @@ class Blocker:
         self.hwnd = None
 
 
+# ---------------------------------------------------------------- o'chirishdan oldin teskari sanoq oynasi
+# Ekranning o'ng past burchagida, eng ustida, lekin fokusni olmaydigan (hodim ishini saqlay oladi) kichik oyna:
+# "Kompyuter 0:47 dan keyin o'chiriladi — ishlaringizni saqlang". Bekor qilinsa (shutdown /a) — yopiladi.
+user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+user32.SetWindowRgn.argtypes = [wt.HWND, wt.HRGN, wt.BOOL]
+gdi32.CreateRoundRectRgn.restype = wt.HRGN
+gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+_CD_FN = {"fn": None}
+
+
+def _cd_static_wndproc(hwnd, msg, wparam, lparam):
+    fn = _CD_FN["fn"]
+    if fn is not None:
+        try:
+            return fn(hwnd, msg, wparam, lparam)
+        except Exception:
+            log("Taymer oyna xatosi", traceback.format_exc())
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+_CD_PROC = WNDPROC(_cd_static_wndproc)
+_CD_CLASS = {"ok": False}
+
+
+class Countdown:
+    def __init__(self):
+        self.hwnd = None
+        self.thread = None
+        self.lock = threading.Lock()
+
+    def start(self, secs, title):
+        with self.lock:
+            if self.thread is not None and self.thread.is_alive():
+                return                       # allaqachon sanayapti (tugma ikki marta bosilgan)
+            self.deadline, self.total, self.title = time.time() + secs, secs, title
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def stop(self):
+        with self.lock:
+            if self.hwnd:
+                user32.PostMessageW(self.hwnd, WM_APP_STOP, 0, 0)
+
+    def _run(self):
+        hinst = kernel32.GetModuleHandleW(None)
+        sc = max(0.8, user32.GetSystemMetrics(1) / 1080.0)
+        W, H = int(460 * sc), int(176 * sc)
+        wa = wt.RECT()
+        if not user32.SystemParametersInfoW(0x30, 0, ctypes.byref(wa), 0):        # SPI_GETWORKAREA
+            wa = wt.RECT(0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+        x, y = wa.right - W - int(24 * sc), wa.bottom - H - int(24 * sc)
+        f_title = gdi32.CreateFontW(-int(20 * sc), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI Semibold")
+        f_big = gdi32.CreateFontW(-int(46 * sc), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+        f_txt = gdi32.CreateFontW(-int(15 * sc), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+        b_bg, b_acc, b_bar = gdi32.CreateSolidBrush(rgb(28, 24, 22)), gdi32.CreateSolidBrush(rgb(242, 131, 34)), \
+            gdi32.CreateSolidBrush(rgb(70, 60, 54))
+
+        def paint(hdc):
+            left = max(0, self.deadline - time.time())
+            mdc = gdi32.CreateCompatibleDC(hdc)
+            bmp = gdi32.CreateCompatibleBitmap(hdc, W, H)
+            old = gdi32.SelectObject(mdc, bmp)
+            user32.FillRect(mdc, ctypes.byref(wt.RECT(0, 0, W, H)), b_bg)
+            user32.FillRect(mdc, ctypes.byref(wt.RECT(0, 0, int(6 * sc), H)), b_acc)
+            gdi32.SetBkMode(mdc, 1)
+            pad = int(26 * sc)
+            of = gdi32.SelectObject(mdc, f_title)
+            gdi32.SetTextColor(mdc, rgb(255, 255, 255))
+            user32.DrawTextW(mdc, self.title, -1, ctypes.byref(wt.RECT(pad, int(16 * sc), W - pad, int(46 * sc))), 0x20 | 0x4)
+            gdi32.SelectObject(mdc, f_big)
+            gdi32.SetTextColor(mdc, rgb(242, 131, 34))
+            clock = f"{int(left) // 60}:{int(left) % 60:02d}" if left > 0 else "0:00"
+            user32.DrawTextW(mdc, clock, -1, ctypes.byref(wt.RECT(pad, int(44 * sc), W - pad, int(104 * sc))), 0x20 | 0x4)
+            gdi32.SelectObject(mdc, f_txt)
+            gdi32.SetTextColor(mdc, rgb(225, 215, 206))
+            tip = ("Ochiq ishlaringizni hozir saqlang (Ctrl+S)." if left > 0 else "Kompyuter o'chirilmoqda…")
+            user32.DrawTextW(mdc, tip, -1, ctypes.byref(wt.RECT(int(150 * sc), int(58 * sc), W - pad, int(100 * sc))),
+                             0x10 | 0x0)
+            user32.DrawTextW(mdc, "Rahbar buyrug'i · Gigant Buxgalter", -1,
+                             ctypes.byref(wt.RECT(pad, int(112 * sc), W - pad, int(136 * sc))), 0x20 | 0x4)
+            bx0, bx1, by = pad, W - pad, int(146 * sc)
+            user32.FillRect(mdc, ctypes.byref(wt.RECT(bx0, by, bx1, by + int(8 * sc))), b_bar)
+            done = int((bx1 - bx0) * (1 - left / max(1, self.total)))
+            user32.FillRect(mdc, ctypes.byref(wt.RECT(bx0, by, bx0 + done, by + int(8 * sc))), b_acc)
+            gdi32.SelectObject(mdc, of)
+            gdi32.BitBlt(hdc, 0, 0, W, H, mdc, 0, 0, 0x00CC0020)
+            gdi32.SelectObject(mdc, old)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mdc)
+
+        def wndproc(hwnd, msg, wparam, lparam):
+            if msg == WM_PAINT:
+                ps = PAINTSTRUCT()
+                hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+                paint(hdc)
+                user32.EndPaint(hwnd, ctypes.byref(ps))
+                return 0
+            if msg == WM_ERASEBKGND:
+                return 1
+            if msg == WM_CLOSE or (msg == WM_SYSCOMMAND and (wparam & 0xFFF0) == 0xF060):
+                return 0
+            if msg == WM_TIMER:
+                user32.SetWindowPos(hwnd, wt.HWND(-1), x, y, W, H, 0x0010 | 0x0040)   # NOACTIVATE | SHOWWINDOW
+                user32.InvalidateRect(hwnd, None, False)
+                return 0
+            if msg == WM_APP_STOP:
+                user32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        _CD_FN["fn"] = wndproc
+        if not _CD_CLASS["ok"]:
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = _CD_PROC
+            wc.hInstance = hinst
+            wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))
+            wc.lpszClassName = "GigantAgentCountdown"
+            if not user32.RegisterClassExW(ctypes.byref(wc)):
+                log("Taymer klassi ro'yxatga olinmadi", ctypes.get_last_error())
+                return
+            _CD_CLASS["ok"] = True
+        # TOPMOST | TOOLWINDOW | NOACTIVATE — ustida turadi, lekin hodim yozayotgan oynadan fokusni olmaydi
+        hwnd = user32.CreateWindowExW(0x8 | 0x80 | 0x08000000, "GigantAgentCountdown", "Gigant taymer", 0x80000000,
+                                      x, y, W, H, None, None, hinst, None)
+        if not hwnd:
+            log("Taymer oynasi yaratilmadi", ctypes.get_last_error())
+            return
+        self.hwnd = hwnd
+        rgn = gdi32.CreateRoundRectRgn(0, 0, W + 1, H + 1, int(28 * sc), int(28 * sc))
+        user32.SetWindowRgn(hwnd, rgn, True)
+        user32.ShowWindow(hwnd, 4)                                   # SW_SHOWNOACTIVATE
+        user32.SetTimer(hwnd, 1, 250, None)
+        m = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(m))
+            user32.DispatchMessageW(ctypes.byref(m))
+        _CD_FN["fn"] = None
+        for o in (f_title, f_big, f_txt, b_bg, b_acc, b_bar):
+            gdi32.DeleteObject(o)
+        self.hwnd = None
+
+
+COUNTDOWN = Countdown()
+
+
 # ---------------------------------------------------------------- jonli ekran (JPEG, GDI+)
 class _GUID(ctypes.Structure):
     _fields_ = [("d1", ctypes.c_ulong), ("d2", ctypes.c_ushort), ("d3", ctypes.c_ushort), ("d4", ctypes.c_ubyte * 8)]
@@ -946,7 +1096,9 @@ def send_magic(targets):
     umumiy (255.255.255.255) va tarmoq ichidagi broadcast manzillariga, 3 martadan."""
     import socket
     sent = 0
-    for _ in range(3):
+    # darhol 3 marta, so'ng 5, 15 va 40 soniyadan keyin yana (karta o'chgan zahoti signalni o'tkazib yuborishi mumkin)
+    for delay in (0, 0, 0, 5, 10, 25):
+        time.sleep(delay)
         for t in targets:
             mac = re.sub(r"[^0-9A-Fa-f]", "", str(t.get("mac") or ""))
             if len(mac) != 12:
@@ -989,8 +1141,13 @@ def run_cmd(c, client, pc):
         note = arg or ("Kompyuter rahbar buyrug'i bilan o'chiriladi" if cmd == "shutdown"
                        else "Kompyuter rahbar buyrug'i bilan qayta yoqiladi")
         subprocess.Popen(["shutdown", flag, "/t", "60", "/c", note[:500]], creationflags=no_window)
+        try:      # ekranda teskari sanoq: hodim ishini saqlab oladi
+            COUNTDOWN.start(60, "Kompyuter o'chiriladi" if cmd == "shutdown" else "Kompyuter qayta yoqiladi")
+        except Exception:
+            log("Taymer ochilmadi", traceback.format_exc())
     elif cmd == "cancel":
         subprocess.Popen(["shutdown", "/a"], creationflags=no_window)
+        COUNTDOWN.stop()
     elif cmd == "logoff":
         subprocess.Popen(["shutdown", "/l"], creationflags=no_window)
     elif cmd == "msg":

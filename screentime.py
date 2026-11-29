@@ -197,8 +197,19 @@ def url_domain(u):
     return re.sub(r"^www\.", "", m.group(1).lower()) if m else ""
 
 
+POWER_CMDS = ("shutdown", "restart", "logoff", "lock", "cancel")
+POWER_TTL = 60      # o'chirish kabi buyruq oflayn kompyuterni shuncha soniyadan ortiq kutmaydi
+DOWN = {}           # pc_id -> o'chirish/qayta yoqish buyrug'i yetkazilgan vaqt
+
+
 def pc_online(r):
-    return r["last_seen"] and time.time() - r["last_seen"] < ONLINE_SEC
+    if not r["last_seen"]:
+        return False
+    gap = time.time() - r["last_seen"]
+    # O'chirish buyrug'i olingan va agent 25 soniyadan beri jim — kompyuter o'chdi (2 daqiqa kutib o'tirmaymiz)
+    if r["id"] in DOWN and gap > 25:
+        return False
+    return gap < ONLINE_SEC
 
 
 def pc_now(r):
@@ -297,6 +308,8 @@ def _touch_pc(e, body, ip, cur, t_now):
         LIVE_URL.pop(e["tg_id"], None)
     pc_id = old["id"] if old else db.execute("SELECT id FROM st_pcs WHERE pc=? AND winuser=?",
                                              (pc, user)).fetchone()["id"]
+    if pc_id in DOWN and (cur.get("boot") or 0) > DOWN[pc_id]:
+        DOWN.pop(pc_id, None)            # qayta yondi (yangi Windows seansi)
     net = _clean_net((body.get("now") or {}).get("net") if isinstance(body.get("now"), dict) else None)
     if net is not None:          # oflayn bo'lganda ham oxirgi ma'lumot saqlanadi (yoqish uchun MAC kerak)
         db.execute("UPDATE st_pcs SET net=? WHERE id=? AND COALESCE(net,'')!=?", (net, pc_id, net))
@@ -318,10 +331,20 @@ def _exchange(e, pc_id, body, t_now):
         if r:
             db.execute("UPDATE st_cmds SET done=? WHERE id=?", (t_now, i))
             finished.append(r)
-    cmds = db.execute("SELECT id,cmd,arg FROM st_cmds WHERE pc_id=? AND sent IS NULL AND created>? ORDER BY id",
+    cmds = db.execute("SELECT id,cmd,arg,created FROM st_cmds WHERE pc_id=? AND sent IS NULL AND created>? ORDER BY id",
                       (pc_id, t_now - CMD_TTL)).fetchall()
+    # O'chirish/qayta yoqish kabi buyruqlar faqat POWER_TTL soniya kutadi: kompyuter keyinroq (yoqilgandan so'ng)
+    # ularni olib, yana ogohlantirish chiqarib o'chib qolmasin.
+    stale = [c for c in cmds if c["cmd"] in POWER_CMDS and c["created"] < t_now - POWER_TTL]
+    cmds = [c for c in cmds if c not in stale]
+    for c in stale:
+        db.execute("UPDATE st_cmds SET sent=?, done=? WHERE id=?", (t_now, t_now, c["id"]))
     for c in cmds:
         db.execute("UPDATE st_cmds SET sent=? WHERE id=?", (t_now, c["id"]))
+        if c["cmd"] in ("shutdown", "restart"):
+            DOWN[pc_id] = t_now                       # tez orada o'chadi — aloqa uzilsa darhol "oflayn"
+        elif c["cmd"] == "cancel":
+            DOWN.pop(pc_id, None)
     return cmds, finished
 
 
@@ -1990,6 +2013,8 @@ def handle_callback(data):
         r = q("SELECT * FROM st_pcs WHERE id=?", (int(p[2]),), one=True)
         if not r:
             return send(OWNER, "Kompyuter topilmadi.") or True
+        if p[1] in POWER_CMDS and not pc_online(r):
+            return send(OWNER, "⚠️ Kompyuter oflayn — buyruq yuborilmadi.") or True
         queue_cmd(r["id"], p[1])
         send(OWNER, f"⏳ {CMD_LABEL[p[1]]}: buyruq yuborildi, bir necha soniyada bajariladi."
              + ("" if pc_online(r) else "\n⚠️ Kompyuter hozir oflayn — 10 daqiqa ichida yoqilsa bajariladi."))
@@ -2557,8 +2582,11 @@ def do_cmd(f):
             n = queue_all(cmd, arg, notify=0)
         log("DASHBOARD PC all", cmd)
         return "cmd_ok", f"{n} ta kompyuterga yuborildi"
-    if not (pc.isdigit() and q("SELECT 1 FROM st_pcs WHERE id=?", (int(pc),), one=True)):
+    row = q("SELECT * FROM st_pcs WHERE id=?", (int(pc),), one=True) if pc.isdigit() else None
+    if not row:
         return "pc_none", "Kompyuter topilmadi"
+    if cmd in POWER_CMDS and not pc_online(row):
+        return "cmd_bad", "Kompyuter oflayn — buyruq yuborilmadi"
     if cmd in ("block", "unblock"):
         set_block(int(pc), cmd == "block", arg, notify=0)
     else:
