@@ -144,7 +144,8 @@ CREATE TABLE IF NOT EXISTS obligations(
 for _col, _typ in (("activity", "TEXT"), ("staff", "TEXT"), ("c1", "TEXT"), ("note", "TEXT"),
                    ("regime", "TEXT"), ("perk", "TEXT"), ("rating", "TEXT"), ("rating_ts", "TEXT"),
                    ("sort", "INTEGER"), ("active", "INTEGER DEFAULT 1"), ("aliases", "TEXT"),
-                   ("lead", "INTEGER")):                    # korxona qaysi Bosh buxgalter jamoasiniki (NULL — jamoasiz)
+                   ("lead", "INTEGER"),                     # korxona qaysi Bosh buxgalter jamoasiniki (NULL — jamoasiz)
+                   ("control", "INTEGER")):                 # Контроль: korxona ishini nazorat qiluvchi (odatda ZAM)
     if _col not in {r[1] for r in db.execute("PRAGMA table_info(companies)")}:
         db.execute(f"ALTER TABLE companies ADD COLUMN {_col} {_typ}")
 for _col, _typ in (("role", "TEXT DEFAULT 'hodim'"), ("pw_hash", "TEXT"),      # rollar (hodim / bosh / zam / boshliq)
@@ -820,15 +821,23 @@ def handle_report(e, body):
 
 # ---------------------------------------------------------------- hisobotlar jadvali (Excel o'rniga)
 # (kod, jadvaldagi nom, Excel'dagi nom) — jadval ustunlari shu tartibda
-TAXES = [("jshds", "JShDS / IJS", "Подоход И ЕСП"), ("inps", "INPS", "ИНПС"), ("nds", "QQS", "НДС"),
-         ("div", "Dividend", "ДИВИДЕНД"), ("enp", "Aylanma (ENP)", "ЕНП"), ("prib", "Foyda", "ПРИБЫЛЬ"),
-         ("imush", "Mol-mulk", "ИМУЩ."), ("zem", "Yer", "ЗЕМЛЯ"), ("voda", "Suv", "ВОДА"),
-         ("akciz", "Aksiz", "АКЦИЗ"), ("nedra", "Yer qa'ri", "НЕДРА"), ("balans", "Balans", "Баланс"),
-         ("finres", "Moliyaviy natija", "Фин. Резуль"),
+TAXES = [("jshds", "JShDS / IJS", "РАСЧЕТ налога на доходы физических лиц и социального налога"),
+         ("arenda", "Ijara (manbada)", "Налог на доходы, исчисляемый у источника выплаты по аренде имущества"),
+         ("inps", "INPS", "ИНПС"), ("nds", "QQS", "Расчет налога на добавленную стоимость"),
+         ("nds_u", "QQS (soddalashtirilgan)", "Расчет налога на добавленную стоимость в упрощенном порядке"),
+         ("div", "Dividend", "Расчет налога на доходы, выплачиваемые в виде дивидендов и процентов"), ("enp", "Aylanma (ENP)", "Расчет налога с оборота"),
+         ("prib_av", "Foyda avansi (spravka)", "Справка для исчисления авансовых платежей по налогу на прибыль"),("prib", "Foyda", "Расчет налога на прибыль"),
+         ("imush", "Mol-mulk", "Налог на имущество"), ("zem", "Yer", "Расчет земельного налога с юридических лиц, уплачиваемого за земли несельскохозяйственного назначения"), ("voda", "Suv", "Налог за пользование водными ресурсами"),
+         ("akciz", "Aksiz", "Акцизный налог"), ("nedra", "Yer qa'ri", "Расчет налога за пользование недрами"), ("balans", "Balans", "Бухгалтерский баланс"),
+         ("finres", "Moliyaviy natija", "Отчет о финансовых результатах"),
          ("stat_y", "Statistika (yillik)", "СТАТ. ЙИЛЛИК"), ("stat_m", "Statistika (oylik)", "СТАТ. ОЙЛИК")]
 TAX_NAME = {k: n for k, n, _ in TAXES}
-# soliq.uz hisobot nomi (kichik harf) -> kod. Tartib muhim: "дивиденд" "доходы" dan oldin tekshiriladi.
-TAX_MATCH = [("div", ("дивиденд",)), ("jshds", ("доходов физических", "доходы физических", "социальн", "ндфл")),
+# soliq.uz hisobot nomi (kichik harf) -> kod. Tartib muhim: "дивиденд" "доходы" dan oldin tekshiriladi;
+# "аренд" — "имуществ" dan oldin ("...по аренде имущества" mol-mulk solig'i emas, ijara daromadidan soliq).
+# "Справка ... авансовых платежей по налогу на прибыль" — "на прибыль" dan oldin; mol-mulk solig'i avansi — imush'da qoladi
+TAX_MATCH = [("prib_av", ("авансовых платежей по налогу на прибыл", "авансовых платежей налога на прибыл")),
+             ("arenda", ("аренд",)), ("nds_u", ("стоимость в упрощ", "стоимости в упрощ")),   # oddiy QQS dan oldin
+             ("div", ("дивиденд",)), ("jshds", ("доходов физических", "доходы физических", "социальн", "ндфл")),
              ("inps", ("накопительн",)), ("nds", ("добавленн",)),
              ("enp", ("с оборота", "единого налогового", "единый налог")), ("prib", ("на прибыль",)),
              ("imush", ("имуществ",)), ("zem", ("земельн", "за землю")), ("voda", ("водн",)), ("akciz", ("акциз",)),
@@ -904,6 +913,50 @@ def record_filing(inn, rec, sender, ts):
         db.commit()
 
 
+def fix_arenda_once():
+    """Bir martalik: "аренда" hisobotlari avval "Mol-mulk" (imush) ga yozilib qolgan — o'sha yozuvlar o'chiriladi va
+    shu korxonalarning hamma hisobotlari qayta yoziladi (ijara -> arenda, haqiqiy mol-mulk hisobotlari tiklanadi)."""
+    if not once("fix_arenda_v1"):
+        return
+    rows = q("SELECT report_id, inn, data FROM reports WHERE data LIKE '%аренд%'")
+    ids = sorted({r["report_id"] for r in rows if tax_of(json.loads(r["data"] or "{}").get("Наименование")) == "arenda"})
+    inns = sorted({r["inn"] for r in rows if r["report_id"] in ids})
+    if not ids:
+        return
+    n = 0
+    with LOCK:
+        for i in range(0, len(ids), 400):
+            part = ids[i:i + 400]
+            n += db.execute(f"DELETE FROM filings WHERE tax='imush' AND source='soliq' AND report_id IN "
+                            f"({','.join('?' * len(part))})", part).rowcount
+        db.commit()
+    for inn in inns:
+        backfill_filings(inn)
+    log("FIX ARENDA:", n, "ta noto'g'ri Mol-mulk yozuvi o'chirildi,", len(inns), "korxona qayta yozildi")
+
+
+def fix_retax_once(flag):
+    """Bir martalik: yangi soliq turi qo'shilgach, avval boshqa ustunga yozilib qolgan soliq.uz hisobotlari
+    (hozirgi tax_of bo'yicha boshqa turga tegishli) o'chiriladi va o'sha korxonalar hisobotlari qayta yoziladi."""
+    if not once(flag):
+        return
+    bad, inns = [], set()
+    for f in q("SELECT f.inn, f.period, f.tax, r.data FROM filings f JOIN reports r ON r.report_id=f.report_id "
+               "WHERE f.source='soliq' GROUP BY f.inn, f.period, f.tax"):
+        t = tax_of(json.loads(f["data"] or "{}").get("Наименование"))
+        if t and not t.startswith("x:") and t != f["tax"] and not (f["tax"] in ("stat_y", "stat_m") and t == "stat_m"):
+            bad.append((f["inn"], f["period"], f["tax"]))
+            inns.add(f["inn"])
+    if not bad:
+        return
+    with LOCK:
+        db.executemany("DELETE FROM filings WHERE inn=? AND period=? AND tax=? AND source='soliq'", bad)
+        db.commit()
+    for inn in sorted(inns):
+        backfill_filings(inn)
+    log("FIX RETAX", flag, len(bad), "ta yozuv to'g'ri ustunga ko'chirildi,", len(inns), "korxona")
+
+
 def backfill_filings(inn=None):
     """Jadval paydo bo'lishidan oldin kelgan hisobotlarni ham jadvalga yozadi (takror ishlatsa zarari yo'q).
     inn berilsa — faqat shu korxona (qo'lda belgi olib tashlanganda avtomatik holatni tiklash uchun)."""
@@ -947,7 +1000,7 @@ def name_key(s):
 # Soliq turining o'z chastotasi (korxona sozlamasidan ustun): foyda — chorakda (3,6,9,12-oy);
 # balans, moliyaviy natija — yilda bir marta (12-oy davri). Qolganlari — korxona majburiyatiga qarab.
 # statistika (yillik va oylik, "man"): faqat qo'lda belgilanadi — hech qachon talab qilinmaydi, katakda "—".
-TAX_FREQ = {"prib": "q", "balans": "y", "finres": "y", "stat_y": "man", "stat_m": "man"}
+TAX_FREQ = {"prib": "q", "prib_av": "q","balans": "y", "finres": "y", "stat_y": "man", "stat_m": "man"}
 
 
 def tax_due_month(tax, month, freq):
@@ -3185,13 +3238,18 @@ let edInn=null;
 (function(){const sel=$('#eStaff');if(!sel)return;let h='<option value="">— biriktirilmagan</option>',grp=false;
  PICKS.staff.forEach(([v,l])=>{if(v===null){h+=(grp?'</optgroup>':'')+'<optgroup label="'+l.replace(/"/g,'&quot;')+'">';grp=true}
   else if(v!=='')h+='<option value="'+v+'">'+l.replace(/</g,'&lt;')+'</option>'});
- sel.innerHTML=h+(grp?'</optgroup>':'')})();
+ sel.innerHTML=h+(grp?'</optgroup>':'');
+ const cs=$('#eCtl');let ch='<option value="">— yo‘q</option>',cg=false;
+ (PICKS.control||[]).forEach(([v,l])=>{if(v===null){ch+=(cg?'</optgroup>':'')+'<optgroup label="'+l.replace(/"/g,'&quot;')+'">';cg=true}
+  else if(v!=='')ch+='<option value="'+v+'">'+l.replace(/</g,'&lt;')+'</option>'});
+ cs.innerHTML=ch+(cg?'</optgroup>':'')})();
 $$('td.del .edt').forEach(b=>b.onclick=e=>{e.stopPropagation();const tr=b.closest('tr'),inn=tr.dataset.inn,c=COS[inn];if(!c)return;
  edInn=inn;const fm=$('#eForm');$('#eInn').textContent='INN '+inn;
  ['name','activity','regime','c1','aliases'].forEach(k=>fm.elements[k].value=c[k]||'');
  const sel=$('#eStaff');sel.value=c.staff;if(sel.value!==c.staff){const u=(c.staff||'').split('@')[0];
   const o=[...sel.options].find(x=>x.value.split('@')[0]===u);sel.value=o?o.value:''}
  sel.dataset.orig=sel.value;
+ const cs=$('#eCtl');cs.value=c.control||'';if(cs.value!==(c.control||''))cs.value='';cs.dataset.orig=cs.value;
  $$('#eTax input').forEach(x=>{x.checked=c.taxes.includes(x.value);x.dataset.orig=x.checked?'1':''});
  $('#eErr').hidden=true;$('#dEdit').showModal()});
 $('#eForm')&&($('#eForm').onsubmit=async e=>{e.preventDefault();const fm=e.target,btn=$('#eSave');
@@ -3200,6 +3258,7 @@ $('#eForm')&&($('#eForm').onsubmit=async e=>{e.preventDefault();const fm=e.targe
   taxes:$$('#eTax input').filter(x=>x.checked).map(x=>x.value).join(','),
   taxes_touched:$$('#eTax input').filter(x=>(x.checked?'1':'')!==x.dataset.orig).map(x=>x.value).join(',')};
  const sel=$('#eStaff');if(sel.value!==sel.dataset.orig)data.staff=sel.value;
+ const cs=$('#eCtl');if(cs.value!==cs.dataset.orig)data.control=cs.value;
  btn.disabled=true;
  try{await api(data);location.reload()}catch(x){btn.disabled=false}});
 // Matnli kataklar: bosing — yozing — Enter (Esc — bekor)
@@ -3261,12 +3320,13 @@ menu.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>setCell(b.dataset.v))
 menu.querySelector('form').onsubmit=e=>{e.preventDefault();const t=menu.querySelector('input').value.trim();if(t)setCell('t:'+t)};
 // Ro'yxatdan tanlash: Ходимлар (bot hodimlari), Солиқ режими, Период
 const pick=$('#pick');let pcur=null;
-const PT={staff:'Ходимлар',regime:'Солиқ режими',perk:'Период'};
+const PT={staff:'Ходимлар',control:'Контроль',regime:'Солиқ режими',perk:'Период'};
 function closePick(){pick.hidden=true;if(pcur)pcur.classList.remove('sel');pcur=null}
-async function setPick(v){const td=pcur;if(!td)return;const f=td.dataset.f;
- try{const j=await api(f==='staff'?{kind:'staff',inn:td.closest('tr').dataset.inn,v}:{kind:'co',inn:td.closest('tr').dataset.inn,field:f,v});
+async function setPick(v){const td=pcur;if(!td)return;const f=td.dataset.f,inn=td.closest('tr').dataset.inn;
+ try{const j=await api(f==='staff'?{kind:'staff',inn,v}:f==='control'?{kind:'control',inn,v}:{kind:'co',inn,field:f,v});
   if(j.reload){location.reload();return}
-  td.textContent=j.text;td.dataset.v=j.text;closePick();td.classList.add('saved');setTimeout(()=>td.classList.remove('saved'),1300)}catch(e){}}
+  if(COS[inn]&&f==='control')COS[inn].control=v;
+  td.textContent=j.text;td.dataset.v=f==='control'?v:j.text;closePick();td.classList.add('saved');setTimeout(()=>td.classList.remove('saved'),1300)}catch(e){}}
 $$('td.pk').forEach(td=>td.onclick=e=>{e.stopPropagation();if(pcur===td)return closePick();closePick();closeMenu();pcur=td;td.classList.add('sel');
  const f=td.dataset.f;pick.querySelector('.mh').textContent=td.closest('tr').dataset.name+' · '+PT[f];
  const box=pick.querySelector('.opts');box.innerHTML='';
@@ -3275,7 +3335,7 @@ $$('td.pk').forEach(td=>td.onclick=e=>{e.stopPropagation();if(pcur===td)return c
   if(v===td.dataset.v&&v!=='')b.className='on';b.onclick=()=>setPick(v);box.appendChild(b)});
  if(f==='staff'&&PICKS.staff.filter(x=>x[0]).length<2){const s=document.createElement('div');s.className='sub';
   s.textContent='Botda hali hodim yo‘q — avval hodim qo‘shing.';box.prepend(s)}
- const fm=pick.querySelector('form');fm.hidden=f==='staff';fm.querySelector('input').value='';pick.hidden=false;
+ const fm=pick.querySelector('form');fm.hidden=f==='staff'||f==='control';fm.querySelector('input').value='';pick.hidden=false;
  const r=td.getBoundingClientRect(),w=pick.offsetWidth,h=pick.offsetHeight;
  let x=Math.min(r.left,innerWidth-w-8),y=r.bottom+4;if(y+h>innerHeight-8)y=Math.max(8,r.top-h-4);
  pick.style.left=Math.max(8,x)+'px';pick.style.top=y+'px'});
@@ -3453,9 +3513,13 @@ def render_matrix(nav, flash=""):
         sv = f'{r["resp"]}@{"" if ld is None else ld}' if r["resp"] else ""
         cos[c["inn"]] = {"name": c["name"] or "", "activity": c.get("activity") or "", "regime": c.get("regime") or "",
                          "c1": c.get("c1") or "", "aliases": c.get("aliases") or "", "staff": sv,
+                         "control": str(c.get("control") or ""),
                          "taxes": req_tax.get(c["inn"], [])}
         staff_td = (f'<td class="pk" data-f="staff" data-v="{sv}" title="Bosing — hodimni tanlang">{esc(r["staff"])}'
                     + (f'<div class="sub">👥 {esc(emp_name(ld))}</div>' if ld is not None and r["resp"] else "") + '</td>')
+        ctl = c.get("control")
+        ctl_td = (f'<td class="pk" data-f="control" data-v="{ctl or ""}" title="Bosing — nazorat qiluvchini tanlang">'
+                  f'{esc(emp_name(ctl)) if ctl else ""}</td>')
         rp_td = (f'<td class="pk" data-f="regime" data-v="{esc(c.get("regime") or "")}">{esc(c.get("regime") or "")}</td>'
                  f'<td class="ro per">{period_label(per)}</td>')
         g, gtxt = rating_grade(c.get("rating"))
@@ -3467,11 +3531,8 @@ def render_matrix(nav, flash=""):
             f'<tr{" class=gone" if gone else ""} data-k="{esc(key)}" data-s="{esc(r["staff"] or "—")}" '
             f'data-m="{1 if miss else 0}" data-inn="{esc(c["inn"])}" data-name="{esc(c["name"] or c["inn"])}">'
             f'<td class="n" title="Bosing — tanlash, so‘ng № ustidagi ▲/▼ bilan suring"><span class="nn">{i}</span></td><td class="co ed" data-f="name">{esc(c["name"] or "")}</td>'
-            f'<td class="ed" data-f="activity">{esc(c.get("activity") or "")}</td><td class="ro">{esc(c["inn"])}</td>{rt_td}'
+            f'<td class="ed" data-f="activity">{esc(c.get("activity") or "")}</td><td class="ro">{esc(c["inn"])}</td>{rt_td}{ctl_td}'
             f'{staff_td}<td class="ed" data-f="c1">{esc(c.get("c1") or "")}</td>{rp_td}{"".join(tds)}'
-            f'<td class="ed al" data-f="aliases" style="min-width:150px" title="Telegram guruh / chat nomi, qisqa nom, '
-            f'1C baza nomi — vergul bilan. Shu so‘zlar oyna nomida ko‘rinsa, ish shu korxonaga yoziladi">'
-            f'{esc(c.get("aliases") or "")}</td>'
             f'<td class="ed" data-f="note" style="min-width:160px">{esc(c.get("note") or "")}</td>'
             f'<td class="del"><button type="button" class="edt" title="Tahrirlash: nomi, hodim, soliq turlari…" '
             f'aria-label="Tahrirlash">✎</button><form class="hide" method="post" action="/dashboard/company">'
@@ -3521,7 +3582,14 @@ def render_matrix(nav, flash=""):
     if staff_pick:
         staff_pick.append((None, "Jamoasiz"))
     staff_pick += [(f"{u}@", n) for u, n in emps]
-    picks = {"staff": staff_pick + [("", "— biriktirilmagan")],
+    # Контроль: avval ZAM / Boshliq, so'ng qolgan hodimlar (soliq maslahatchisi va h.k.)
+    all_emps = active_employees()
+    top_ctl = [e_ for e_ in all_emps if e_["role"] in ("zam", "boshliq")]
+    ctl_pick = ([(None, "ZAM / Boshliq")] + [(str(e_["tg_id"]), e_["name"]) for e_ in top_ctl] + [(None, "Hodimlar")]
+                if top_ctl else [])
+    ctl_pick += [(str(e_["tg_id"]), e_["name"]) for e_ in all_emps if e_ not in top_ctl]
+    picks = {"control": ctl_pick + [("", "— yo‘q")],
+             "staff": staff_pick + [("", "— biriktirilmagan")],
              "regime": [(x, x) for x in REGIMES] + [("", "— bo‘sh")],
              "perk": [(x, x) for x in PERKS] + [("", "— bo‘sh")]}
     picks_js = json.dumps(picks).replace("<", "\\u003c")
@@ -3564,9 +3632,9 @@ hodimlar soliq.uz da “Отправить” bosgach katak o‘zi to‘ladi</p>
 Soliq katagini bosing — soliq.uz dan kelgan hamma ma’lumot va o‘zgartirish. Yashil — topshirilgan, sariq — tekshiruvda,
 to‘q sariq — kech, qizil — xato, qizil ramka — qarz.</p>
 <div class="card glass"><table class="sheet"><thead><tr><th class="l nh">{mv_btns}№</th><th class="co l">Наименование организации</th>
-<th class="l">Вид деятельности</th><th class="l">ИНН</th><th class="l">Рейтинг</th><th class="l">Ходимлар</th><th class="l">1C</th>
+<th class="l">Вид деятельности</th><th class="l">ИНН</th><th class="l">Рейтинг</th><th class="l" title="Korxona ishini nazorat qiluvchi (ZAM yoki soliq maslahatchisi)">Контроль</th><th class="l">Ходимлар</th><th class="l">1C</th>
 <th class="l">Солиқ режими</th><th class="l">Период</th>{head}
-{'<th class="l">Бошқа ҳисоботлар</th>' if m['other'] else ''}<th class="l" title="Telegram guruh / chat nomi, qisqa nom — vergul bilan">Chat / kalit so‘zlar</th><th class="l">Изоҳ</th><th></th></tr></thead>
+{'<th class="l">Бошқа ҳисоботлар</th>' if m['other'] else ''}<th class="l">Изоҳ</th><th></th></tr></thead>
 <tbody>{''.join(body) or '<tr><td colspan="24" class="mut">Korxonalar yo‘q — “+ Mijoz” tugmasini bosing</td></tr>'}</tbody></table></div>
 </div>
 <div id="pane-log" class="pane" hidden>
@@ -3598,6 +3666,7 @@ hamma hisobotlar — har bir maydon bilan (oxirgi holati).</p>
 <form id="eForm" autocomplete="off">
 <label>Korxona nomi<input type="text" name="name" required maxlength="120"></label>
 <label>Faoliyat turi<input type="text" name="activity" maxlength="80"></label>
+<label>Контроль <span class="sub">(nazorat qiluvchi — ZAM yoki soliq maslahatchisi)</span><select name="control" id="eCtl"></select></label>
 <label>Hodim<select name="staff" id="eStaff"></select></label>
 <label>Солиқ режими<input type="text" name="regime" maxlength="40" list="dlReg"></label>
 <label>1C<input type="text" name="c1" maxlength="40"></label>
@@ -3643,7 +3712,7 @@ def matrix_csv(nav, kind=""):
                                    + [d.get(f) for f in LOG_FIELDS]))
         return "﻿" + "\r\n".join(lines) + "\r\n"
     m = period_matrix(per)
-    lines = [_csv_line(["№", "Наименование организации", "Вид деятельности", "ИНН", "Рейтинг", "Ходимлар", "1C",
+    lines = [_csv_line(["№", "Наименование организации", "Вид деятельности", "ИНН", "Рейтинг", "Контроль", "Ходимлар", "1C",
                         "Солиқ режими", "Период"]
                        + [x for _k, _n, x in TAXES] + ["Изоҳ"])]
     for i, r in enumerate(m["rows"], 1):
@@ -3652,7 +3721,7 @@ def matrix_csv(nav, kind=""):
         for k, _n, _x in TAXES:
             ce = r["cells"][k]
             vals.append(ce.get("detail") if ce["st"] == "note" else ("йук" if ce.get("never") else WORDS.get(ce["st"], "")))
-        lines.append(_csv_line([i, c["name"], c.get("activity"), c["inn"], c.get("rating"), r["staff"], c.get("c1"),
+        lines.append(_csv_line([i, c["name"], c.get("activity"), c["inn"], c.get("rating"), emp_name(c["control"]) if c.get("control") else "", r["staff"], c.get("c1"),
                                 c.get("regime"), period_label(per)] + vals + [c.get("note")]))
     return "﻿" + "\r\n".join(lines) + "\r\n"
 
@@ -3681,6 +3750,16 @@ def matrix_api(f):
             db.executemany("UPDATE companies SET sort=? WHERE inn=?", [(n, x) for n, x in enumerate(order, 1)])
             db.commit()
         return {"ok": True, "moved": moved}
+    if kind == "control":
+        # Контроль: korxona ishini nazorat qiluvchi bitta hodim (tarixsiz, oddiy belgi)
+        uid = int(v) if v.isdigit() else None
+        if uid is not None and not emp(uid):
+            return {"ok": False, "error": "Bunday faol hodim yo'q — sahifani yangilang"}
+        if not q("SELECT 1 FROM companies WHERE inn=?", (inn,), one=True):
+            return {"ok": False, "error": "Korxona topilmadi — sahifani yangilang"}
+        q("UPDATE companies SET control=? WHERE inn=?", (uid, inn))
+        log("CONTROL", inn, uid)
+        return {"ok": True, "text": emp_name(uid) if uid else ""}
     if kind == "edit":
         # ✎ oynasi: hamma maydonlar birdaniga. Soliq turlari: faqat o'zgartirilganlari (taxes_touched) yoziladi —
         # belgilansa "topshiradi" (davriyligi saqlanadi), belgisi olinsa "йук" (topshirmaydi).
@@ -3694,6 +3773,10 @@ def matrix_api(f):
           (name, vals["activity"], vals["regime"], vals["c1"], vals["aliases"], inn))
         if "staff" in f:
             res = matrix_api({"inn": inn, "p": per, "kind": "staff", "v": f.get("staff", "")})
+            if not res.get("ok"):
+                return res
+        if "control" in f:
+            res = matrix_api({"inn": inn, "p": per, "kind": "control", "v": f.get("control", "")})
             if not res.get("ok"):
                 return res
         want = {t for t in f.get("taxes", "").split(",") if t in TAX_NAME}
@@ -4271,6 +4354,9 @@ def main():
     if not DASH_PASSWORD:
         print("⚠️  config.json: DASHBOARD_PASSWORD bo'sh — dashboard ochilmaydi.")
     st.init(globals())
+    fix_arenda_once()
+    fix_retax_once("fix_retax_nds_u_v1")
+    fix_retax_once("fix_retax_prib_av_v1")
     backfill_filings()
     # Serverda "BIND": "127.0.0.1" — dashboardga faqat tunnel orqali kiriladi
     server = ThreadingHTTPServer((CFG.get("BIND", "0.0.0.0"), PORT), Handler)
