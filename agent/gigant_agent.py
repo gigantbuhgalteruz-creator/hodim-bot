@@ -8,7 +8,9 @@ Nima qiladi:
   * serverdan buyruq olsa bajaradi: bloklash, o'chirish, qayta yoqish, chiqish, xabar, skrinshot;
   * ekran yozuvi: har 10 soniyada kichik kadr (kuzatuv kamerasi kabi; server 2 kundan keyin o'chiradi);
   * "kompyuter klub" bloki: butun ekranni yopadigan oyna (rahbar ochmaguncha ishlab bo'lmaydi);
-  * buyruqlarni darhol olish uchun serverda doimiy "kutish" so'rovi (long-poll) ushlab turadi.
+  * buyruqlarni darhol olish uchun serverda doimiy "kutish" so'rovi (long-poll) ushlab turadi;
+  * 2.0+: tarmoq kartasi (MAC, kabel/Wi-Fi) va Wake-on-LAN tayyorligini serverga aytadi; server so'rasa,
+    shu tarmoqdagi o'chiq kompyuterga "uyg'ot" (magic packet) signalini yuboradi — masofadan yoqish uchun.
 
 Faqat Python standart kutubxonasi (ctypes) ishlatiladi; python.org embeddable Python bilan ishlaydi.
 Sozlama: %ProgramData%\\GigantAgent\\config.json  {"key": "...", "server": "https://...", "disc": "http://IP:8099/u", "dkey": "..."}
@@ -28,7 +30,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-VERSION = "1.9"
+VERSION = "2.0"
 STABLE_URL = "https://gigantbuxgalter.com"   # doimiy server manzili (Cloudflare tunnel, o'zgarmaydi)
 SAMPLE_SEC = 5          # necha soniyada bir tekshiriladi
 FLUSH_SEC = 10          # necha soniyada serverga yuboriladi (jonli jurnal uchun tez)
@@ -899,6 +901,72 @@ class Client:
         return self._post(path, data, timeout)
 
 
+# ---------------------------------------------------------------- tarmoq / Wake-on-LAN (masofadan yoqish)
+# Administrator huquqi shart emas: faqat o'qiladi. Wake-on-LAN sozlamasini yoqish — wol.ps1 (administrator, bir marta).
+NET_PS = r"""
+$ErrorActionPreference='SilentlyContinue'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$o=@(Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | ForEach-Object {
+ $ip=Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 | Select-Object -First 1
+ [pscustomobject]@{n=$_.Name;d=$_.InterfaceDescription;mac=$_.MacAddress;m=[string]$_.PhysicalMediaType;
+  ip=[string]$ip.IPAddress;p=[int]$ip.PrefixLength;s=[string]$_.LinkSpeed}})
+$fs=(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power').HiberbootEnabled
+$wa=(powercfg /devicequery wake_armed) -join '|'
+@{a=$o;fs=$fs;wa=$wa} | ConvertTo-Json -Compress -Depth 3
+"""
+
+
+def net_info():
+    """Faol tarmoq kartalari: nomi, MAC, turi (802.3 — kabel, 802.11 — Wi-Fi), IPv4/prefiks; Fast Startup va
+    uyg'otishga ruxsat berilgan qurilmalar ro'yxati. Xato bo'lsa None."""
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                              "-Command", NET_PS], capture_output=True, timeout=60, creationflags=0x08000000)
+        d = json.loads(out.stdout.decode("utf-8", "replace").strip() or "{}")
+    except Exception:
+        log("Tarmoq ma'lumoti olinmadi", traceback.format_exc())
+        return None
+    a = d.get("a") or []
+    if isinstance(a, dict):          # PowerShell bitta elementni ro'yxat emas, obyekt qilib beradi
+        a = [a]
+    adapters = []
+    for x in a[:6]:
+        mac = str(x.get("mac") or "").upper().replace(":", "-")
+        if not re.fullmatch(r"[0-9A-F]{2}(-[0-9A-F]{2}){5}", mac):
+            continue
+        adapters.append({"n": str(x.get("n") or "")[:60], "d": str(x.get("d") or "")[:80], "mac": mac,
+                         "m": "wifi" if "802.11" in str(x.get("m")) else ("lan" if "802.3" in str(x.get("m")) else "?"),
+                         "ip": str(x.get("ip") or "")[:15], "p": int(x.get("p") or 0), "s": str(x.get("s") or "")[:20]})
+    fs = d.get("fs")
+    return {"a": adapters, "fs": None if fs is None else int(fs), "wa": str(d.get("wa") or "")[:400]}
+
+
+def send_magic(targets):
+    """targets: [{"mac": "AA-BB-..", "b": "192.168.1.255"}] — har biriga Wake-on-LAN "magic packet" (UDP 9 va 7),
+    umumiy (255.255.255.255) va tarmoq ichidagi broadcast manzillariga, 3 martadan."""
+    import socket
+    sent = 0
+    for _ in range(3):
+        for t in targets:
+            mac = re.sub(r"[^0-9A-Fa-f]", "", str(t.get("mac") or ""))
+            if len(mac) != 12:
+                continue
+            pkt = b"\xff" * 6 + bytes.fromhex(mac) * 16
+            for addr in {"255.255.255.255", str(t.get("b") or "255.255.255.255")}:
+                for port in (9, 7):
+                    try:
+                        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                        s.sendto(pkt, (addr, port))
+                        s.close()
+                        sent += 1
+                    except OSError:
+                        pass
+        time.sleep(0.4)
+    log("Wake-on-LAN yuborildi:", ", ".join(str(t.get("mac")) for t in targets), sent)
+    return sent
+
+
 # ---------------------------------------------------------------- buyruqlar
 def show_message(text):
     def run():
@@ -927,6 +995,13 @@ def run_cmd(c, client, pc):
         subprocess.Popen(["shutdown", "/l"], creationflags=no_window)
     elif cmd == "msg":
         show_message(arg)
+    elif cmd == "wol":          # shu tarmoqdagi o'chiq kompyuter(lar)ni yoqish (server shu kompyuterni tanlagan)
+        try:
+            targets = json.loads(arg)
+        except ValueError:
+            targets = []
+        if isinstance(targets, list):
+            threading.Thread(target=send_magic, args=(targets[:20],), daemon=True).start()
     elif cmd == "shot":
         import base64
         png = screenshot_png()
@@ -1074,8 +1149,23 @@ def main():
     kernel32.GetTickCount64.restype = ctypes.c_ulonglong
     astart = int(time.time())
 
+    shared["net"] = state.get("net")           # oxirgi ma'lum tarmoq ma'lumoti (yangisi olinguncha)
+
+    def net_loop():
+        """Tarmoq kartalari (MAC, kabel/Wi-Fi) — ishga tushganda va har 30 daqiqada yangilanadi."""
+        while True:
+            n = net_info()
+            if n is not None:
+                shared["net"] = n
+                state["net"] = n
+            time.sleep(1800)
+
+    threading.Thread(target=net_loop, daemon=True).start()
+
     def now_info():
         n = dict(shared["now"])
+        if shared.get("net"):
+            n["net"] = shared["net"]
         n["blocked"] = blocker.on
         n["boot"] = int(time.time() - kernel32.GetTickCount64() / 1000)   # Windows yoqilgan vaqt
         n["astart"] = astart                                                # agent ishga tushgan vaqt

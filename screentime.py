@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import re
+import struct
 import threading
 import time
 import traceback
@@ -98,7 +99,8 @@ CREATE TABLE IF NOT EXISTS st_web(tg_id INTEGER, day TEXT, domain TEXT, title TE
         if "url" not in {r[1] for r in db.execute("PRAGMA table_info(st_log)")}:
             db.execute("ALTER TABLE st_log ADD COLUMN url TEXT")    # agent 1.8+: brauzer manzil satridan havola
         cols = {r[1] for r in db.execute("PRAGMA table_info(st_pcs)")}
-        for col, typ in (("blocked", "INTEGER DEFAULT 0"), ("block_msg", "TEXT"), ("block_notify", "INTEGER DEFAULT 0")):
+        for col, typ in (("blocked", "INTEGER DEFAULT 0"), ("block_msg", "TEXT"), ("block_notify", "INTEGER DEFAULT 0"),
+                         ("net", "TEXT")):          # agent 2.0+: tarmoq kartalari (MAC, kabel/Wi-Fi) — masofadan yoqish
             if col not in cols:
                 db.execute(f"ALTER TABLE st_pcs ADD COLUMN {col} {typ}")
         db.commit()
@@ -209,6 +211,8 @@ def pc_now(r):
 def pc_state(r):
     """(emoji, matn) — kompyuter hozir qanday holatda."""
     if not pc_online(r):
+        if wake_pending(r["id"]):
+            return "⏳", "yoqilmoqda…"
         if not r["last_seen"]:
             return "⚫", "oflayn"
         ago = datetime.fromtimestamp(r["last_seen"], TZ)
@@ -293,6 +297,9 @@ def _touch_pc(e, body, ip, cur, t_now):
         LIVE_URL.pop(e["tg_id"], None)
     pc_id = old["id"] if old else db.execute("SELECT id FROM st_pcs WHERE pc=? AND winuser=?",
                                              (pc, user)).fetchone()["id"]
+    net = _clean_net((body.get("now") or {}).get("net") if isinstance(body.get("now"), dict) else None)
+    if net is not None:          # oflayn bo'lganda ham oxirgi ma'lumot saqlanadi (yoqish uchun MAC kerak)
+        db.execute("UPDATE st_pcs SET net=? WHERE id=? AND COALESCE(net,'')!=?", (net, pc_id, net))
     try:
         prev = json.loads(old["now"] or "{}") if old else {}
     except ValueError:
@@ -546,7 +553,8 @@ def company_matcher():
     comps = {r["inn"]: r["name"] or r["inn"] for r in rows}
     keys = [(norm_name(r["name"]), r["inn"]) for r in rows]
     for r in rows:
-        keys += [(norm_name(a), r["inn"]) for a in re.split(r"[,;\n]+", r["aliases"] or "") if a.strip()]
+        keys += [(norm_name(a), r["inn"]) for a in re.split(r"[,;\n]+", r["aliases"] or "")
+                 if a.strip() and not norm_name(a).replace(" ", "").isdigit()]   # "/111" kabi faqat raqam — tasodifiy moslik bo'lmasin
     keys = sorted({(k, inn) for k, inn in keys if len(k) >= 3}, key=lambda kv: -len(kv[0]))
 
     def match(*texts):
@@ -1387,6 +1395,9 @@ def _block_state(pc_id):
 
 def _after(e, pc_id, pc, prev, cur, finished):
     """Rahbarga xabarlar: bajarilgan buyruqlar va blok holati o'zgargani (faqat Telegram'dan berilganlar)."""
+    w = WAKES.pop(pc_id, None)          # masofadan yoqilgan kompyuter onlayn bo'ldi
+    if w and time.time() - w["ts"] < 1800 and w["notify"]:
+        send(OWNER, f"⏻ {esc(e['name'])} ({esc(pc)}): kompyuter yondi — {int(time.time() - w['ts'])} soniyada")
     for r in finished:
         if r["notify"] and r["cmd"] in CMD_DONE:
             send(OWNER, f"✅ {esc(e['name'])} ({esc(pc)}): {CMD_DONE[r['cmd']]}")
@@ -1553,6 +1564,140 @@ def block_all(on, msg="", notify=1):
             set_block(r["id"], on, msg, notify)
             n += 1
     return n
+
+
+# ---------------------------------------------------------------- masofadan yoqish (Wake-on-LAN, agent 2.0+)
+# O'chgan kompyuterni o'zi yoqa olmaydi — shu ofis tarmog'idagi YONIQ kompyuter agenti unga "magic packet" yuboradi.
+# Shart: kompyuter kabel (Ethernet) bilan ulangan, BIOS'da Wake on LAN yoqilgan, Windows'da wol.ps1 bir marta ishlatilgan.
+WAKES = {}          # pc_id -> {"ts", "notify", "via"} — yoqish so'ralgan (yonganda rahbarga xabar)
+WAKE_SEC = 240      # shuncha vaqt "yoqilmoqda…" ko'rsatiladi
+
+
+def _clean_net(n):
+    """Agentdan kelgan tarmoq ma'lumotini tekshiradi -> JSON matn yoki None."""
+    if not isinstance(n, dict) or not isinstance(n.get("a"), list):
+        return None
+    ads = []
+    for x in n["a"][:6]:
+        if not isinstance(x, dict):
+            continue
+        mac = str(x.get("mac") or "").upper()
+        ip = str(x.get("ip") or "")
+        if not re.fullmatch(r"[0-9A-F]{2}(-[0-9A-F]{2}){5}", mac):
+            continue
+        try:
+            p = max(0, min(int(x.get("p") or 0), 32))
+        except (TypeError, ValueError):
+            p = 0
+        ads.append({"n": str(x.get("n") or "")[:60], "d": str(x.get("d") or "")[:80], "mac": mac,
+                    "m": x.get("m") if x.get("m") in ("lan", "wifi") else "?",
+                    "ip": ip if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip) else "", "p": p, "s": str(x.get("s") or "")[:20]})
+    fs = n.get("fs")
+    return json.dumps({"a": ads, "fs": fs if fs in (0, 1) else None, "wa": str(n.get("wa") or "")[:400]},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def pc_net(r):
+    try:
+        return json.loads(r["net"] or "{}") if "net" in r.keys() else {}
+    except ValueError:
+        return {}
+
+
+def _bcast(ip, p):
+    """IPv4 va prefiks -> tarmoq broadcast manzili ('192.168.1.255')."""
+    try:
+        n = struct.unpack("!I", bytes(int(x) for x in ip.split(".")))[0]
+    except (ValueError, OverflowError):
+        return "255.255.255.255"
+    mask = (0xFFFFFFFF << (32 - p)) & 0xFFFFFFFF if 0 < p <= 32 else 0xFFFFFF00
+    return ".".join(str(b) for b in struct.pack("!I", (n & mask) | (~mask & 0xFFFFFFFF)))
+
+
+def _ver_ge(v, want):
+    try:
+        return tuple(int(x) for x in str(v).split(".")[:2]) >= want
+    except ValueError:
+        return False
+
+
+def wol_status(r):
+    """Kompyuterni masofadan yoqish mumkinmi: {"ok", "kind": lan/wifi/none/old, "text", "targets"}."""
+    n = pc_net(r)
+    ads = n.get("a") or []
+    lan = [a for a in ads if a.get("m") == "lan"]
+    if not n:
+        return {"ok": False, "kind": "old", "targets": [],
+                "text": "Agent 2.0 hali o‘rnatilmagan — kompyuter yoqilib, agent yangilangach aniqlanadi"}
+    if not lan:
+        return {"ok": False, "kind": "wifi" if ads else "none", "targets": [],
+                "text": "Kompyuter Wi‑Fi orqali ulangan — masofadan yoqish uchun kabel yoki smart rozetka kerak"
+                if ads else "Tarmoq kartasi aniqlanmadi"}
+    armed = n.get("wa") or ""
+    ready = any(a["d"] and a["d"] in armed for a in lan)
+    tips = []
+    if not ready:
+        tips.append("Windows sozlamasi qilinmagan (wol.ps1)")
+    if n.get("fs") == 1:
+        tips.append("Tez ishga tushirish yoqiq")
+    return {"ok": True, "kind": "lan", "ready": ready and n.get("fs") != 1,
+            "targets": [{"mac": a["mac"], "b": _bcast(a["ip"], a["p"]) if a["ip"] else "255.255.255.255"} for a in lan],
+            "text": "Kabel orqali · " + ("tayyor (BIOS’da Wake on LAN ham yoqilgan bo‘lishi kerak)" if not tips
+                                         else "; ".join(tips))}
+
+
+def _relays(r):
+    """Yoqish signalini yuboradigan yoniq kompyuterlar: agent 2.0+, shu ofis (bir xil tashqi IP),
+    iloji bo'lsa — bir xil ichki tarmoq. Eng ko'pi 3 ta."""
+    tnet = [(a["ip"], a["p"]) for a in (pc_net(r).get("a") or []) if a.get("ip")]
+    tsub = {_bcast(ip, p) for ip, p in tnet}
+    cands = []
+    for x in pcs():
+        if x["id"] == r["id"] or not pc_online(x) or not _ver_ge(x["ver"], (2, 0)):
+            continue
+        xsub = {_bcast(a["ip"], a["p"]) for a in (pc_net(x).get("a") or []) if a.get("ip")}
+        same_lan = bool(tsub & xsub)
+        if same_lan or (x["ip"] and x["ip"] == r["ip"]):
+            cands.append((0 if same_lan else 1, -(x["last_seen"] or 0), x))
+    return [c[2] for c in sorted(cands, key=lambda c: c[:2])[:3]]
+
+
+def wake_pc(pc_id, notify=1):
+    """O'chgan kompyuterni yoqish. -> (ok, matn)."""
+    r = q("SELECT p.*, e.name ename FROM st_pcs p LEFT JOIN employees e ON e.tg_id=p.tg_id WHERE p.id=?", (pc_id,), one=True)
+    if not r:
+        return False, "Kompyuter topilmadi"
+    if pc_online(r):
+        return False, "Kompyuter allaqachon yoniq"
+    w = wol_status(r)
+    if not w["ok"]:
+        return False, w["text"]
+    rel = _relays(r)
+    if not rel:
+        return False, "Ofisda yoniq kompyuter (agent 2.0) topilmadi — yoqish signalini yuboradigan kompyuter yo‘q"
+    for x in rel:
+        queue_cmd(x["id"], "wol", json.dumps(w["targets"]), notify=0)
+    WAKES[pc_id] = {"ts": time.time(), "notify": notify, "via": rel[0]["ename"] or rel[0]["pc"]}
+    log("WAKE", pc_id, "via", [x["id"] for x in rel])
+    return True, f"⏻ Yoqish signali yuborildi ({esc(WAKES[pc_id]['via'])} kompyuteri orqali) — 1–2 daqiqada yonishi kerak"
+
+
+def wake_all(notify=1):
+    """Hamma o'chiq (kabel bilan ulangan) kompyuterlarni yoqish. -> (yuborildi, yoqib bo'lmadi)."""
+    ok, bad = 0, 0
+    for r in pcs():
+        if pc_online(r):
+            continue
+        if wake_pc(r["id"], notify)[0]:
+            ok += 1
+        else:
+            bad += 1
+    return ok, bad
+
+
+def wake_pending(pc_id):
+    w = WAKES.get(pc_id)
+    return bool(w and time.time() - w["ts"] < WAKE_SEC)
 
 
 def queue_all(cmd, arg="", notify=1, online_only=True):
@@ -1771,7 +1916,7 @@ def pc_menu_rows():
     rows = [[(f"{pc_state(r)[0]} {pc_title(r)}"[:60], f"pc:{r['id']}")] for r in pcs()]
     rows.append([("⛔ Hammasini bloklash", "pcb:1:all"), ("🔓 Hammasini ochish", "pcb:0:all")])
     rows.append([("📸 Hammasidan skrinshot", "pca:shot"), ("💬 Hammaga xabar", "pcm:all")])
-    rows.append([("⏻ Hammasini o'chirish", "pcq:shutdown:all")])
+    rows.append([("⏻ Hammasini o'chirish", "pcq:shutdown:all"), ("⚡ Hammasini yoqish", "pcw:all")])
     return rows
 
 
@@ -1814,6 +1959,13 @@ def handle_callback(data):
             return send(OWNER, "Kompyuter topilmadi.") or True
         em, txt = pc_state(r)
         i = r["id"]
+        if not pc_online(r):            # o'chiq kompyuter — faqat yoqish (va blok sozlamasi)
+            w = wol_status(r)
+            blk = ("🔓 Blokni ochish", f"pcb:0:{i}") if r["blocked"] else ("⛔ Bloklash", f"pcb:1:{i}")
+            send_kb(OWNER, f"🖥 <b>{esc(pc_title(r))}</b>\nHolat: {em} {esc(txt)}\nMasofadan yoqish: {esc(w['text'])}",
+                    ([[("⚡ Yoqish", f"pcw:{i}")]] if w["ok"] else []) + [[blk],
+                     [("📊 Bugungi screen time", f"pcs:{r['tg_id']}")]])
+            return True
         blk = ("🔓 Blokni ochish", f"pcb:0:{i}") if r["blocked"] else ("⛔ Bloklash", f"pcb:1:{i}")
         send_kb(OWNER, f"🖥 <b>{esc(pc_title(r))}</b>\nHolat: {em} {esc(txt)}",
                 [[blk, ("📸 Skrinshot", f"pcc:shot:{i}")],
@@ -1854,6 +2006,16 @@ def handle_callback(data):
         send(OWNER, f"⏳ {'Bloklash' if on else 'Ochish'} buyrug'i yuborildi (bir necha soniyada bajariladi)."
              + ("" if pc_online(r) else "\n⚠️ Kompyuter hozir oflayn — yoqilganda bajariladi."))
         return True
+    if p[0] == "pcw" and len(p) == 2:              # masofadan yoqish
+        if p[1] == "all":
+            ok, bad = wake_all()
+            return send(OWNER, f"⚡ {ok} ta o'chiq kompyuterga yoqish signali yuborildi"
+                               + (f"\n⚠️ {bad} tasini yoqib bo'lmaydi (Wi‑Fi, agent eski yoki ofisda yoniq kompyuter yo'q)"
+                                  if bad else "") + "\nYonganlari haqida xabar keladi.") or True
+        if p[1].isdigit():
+            ok, text = wake_pc(int(p[1]))
+            send(OWNER, (text + "\nYonganda xabar keladi.") if ok else f"⚠️ {text}")
+        return True
     if p[0] == "pca" and len(p) == 2 and p[1] in ("lock", "shot"):
         n = queue_all(p[1])
         send(OWNER, f"⏳ {CMD_LABEL[p[1]]} — {n} ta onlayn kompyuterga yuborildi.")
@@ -1884,7 +2046,7 @@ HELP = """
 /screen [sana] — kim qaysi dasturda qancha vaqt o'tkazdi
 /screen TG_ID [sana] — bitta hodim batafsil (dasturlar, saytlar)
 /onlayn — hozir kim kompyuterda, nima qilyapti
-/pc — ⛔ bloklash (kompyuter klub kabi) / ochish, o'chirish, xabar, skrinshot
+/pc — ⛔ bloklash (kompyuter klub kabi) / ochish, o'chirish, ⚡ masofadan yoqish, xabar, skrinshot
 /agent — hodim kompyuteriga agent o'rnatish"""
 
 
@@ -1922,7 +2084,7 @@ def agent_file(name):
         ps = (ps.replace("__SERVER_URL__", current_url()).replace("__DISC_URL__", DISC_URL)
               .replace("__DISC_KEY__", DISC_SECRET))
         return ps.encode("utf-8"), "text/plain; charset=utf-8"
-    if name in ("gigant_agent.py", "update.ps1"):
+    if name in ("gigant_agent.py", "update.ps1", "wol.ps1"):
         try:
             with open(os.path.join(adir, name), "rb") as f:
                 return f.read(), "text/plain; charset=utf-8"
@@ -1984,6 +2146,11 @@ tr:last-child td{border-bottom:0}
 .pill{display:inline-block;padding:3px 10px;border-radius:999px;font-weight:600;font-size:12px;background:var(--acc-soft);color:var(--mut);white-space:nowrap}
 .pill.g{background:var(--g-bg);color:var(--g)}.pill.y{background:var(--y-bg);color:var(--y)}.pill.r{background:var(--r-bg);color:var(--r)}
 .acts{display:flex;gap:6px;flex-wrap:wrap}.acts form{margin:0}
+.acts .btn[hidden],.acts .btn.sm[hidden],.acts [hidden]{display:none!important}
+.scr .wk{position:absolute;left:50%;top:62%;transform:translateX(-50%);font:inherit;font-size:12.5px;font-weight:600;border:0;
+border-radius:999px;padding:6px 14px;background:#16a34a;color:#fff;cursor:pointer;z-index:2;white-space:nowrap}
+.scr .wk:hover{filter:brightness(1.08)}.scr .wk:disabled{background:#a8a29e;cursor:default}
+.wt-card.on .scr .wk{display:none}
 .ttl{max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
 .team{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(540px,100%),1fr));gap:14px}
 .member{padding:20px 22px}
@@ -2146,7 +2313,9 @@ def render_page(day, flash=""):
     pcs_html = (f'<div class="wall" id="tiles"></div>'
                 f'<div class="acts" style="margin-top:14px">{btn("all", "block", "⛔ Hammasini bloklash", "ghost", "HAMMA onlayn kompyuterlar bloklansinmi?")}'
                 f'{btn("all", "unblock", "🔓 Hammasini ochish")}'
-                f'<button type="button" class="btn sm ghost" id="bMsgAll">{ic("message")}Xabar yuborish</button></div>'
+                f'<button type="button" class="btn sm ghost" id="bMsgAll">{ic("message")}Xabar yuborish</button>'
+                f'{btn("all", "wake", "⚡ Hammasini yoqish", "ghost", "Hamma o‘chiq kompyuterlarga yoqish signali yuborilsinmi?")}'
+                f'{btn("all", "shutdown", "⏻ Hammasini o‘chirish", "ghost", "HAMMA onlayn kompyuterlar o‘chirilsinmi? Hodim ekranida 60 soniya ogohlantirish chiqadi, saqlanmagan ishlar yo‘qolishi mumkin.")}</div>'
                 if allpcs else '<div class="glass" style="padding:20px">Hali agent o‘rnatilmagan. '
                                'Telegram botga <b>/agent</b> yozing — o‘rnatish yo‘riqnomasi keladi.</div>')
     if allpcs and no_agent:
@@ -2252,7 +2421,12 @@ def render_page(day, flash=""):
 <div><span class="sub">Ish dasturlari</span><b id="mProd" style="color:var(--g)"></b></div><div><span class="sub">Chalg‘ish</span><b id="mUn" style="color:var(--r)"></b></div></div>
 <div class="blockbox"><input id="mMsg" maxlength="300" placeholder="Ekranda chiqadigan matn (ixtiyoriy), masalan: Ish vaqti tugadi">
 <button type="button" class="btn big" id="mBlock"></button></div>
-<div class="acts mt"><button type="button" class="btn sm ghost" data-cmd="msg">{ic("message")}Hodimga xabar yuborish</button></div>
+<div class="acts mt"><button type="button" class="btn sm ghost" data-cmd="msg">{ic("message")}Hodimga xabar yuborish</button>
+<button type="button" class="btn sm ok" data-cmd="wake" id="mWake" hidden>⚡ Yoqish</button>
+<button type="button" class="btn sm ghost" data-cmd="restart" data-on="1" data-ask="Kompyuter qayta yoqilsinmi? Hodim ekranida 60 soniya ogohlantirish chiqadi.">{ic("restart")}Qayta yoqish</button>
+<button type="button" class="btn sm ghost" data-cmd="shutdown" data-on="1" data-ask="Kompyuter o‘chirilsinmi? Hodim ekranida 60 soniya ogohlantirish chiqadi, saqlanmagan ishlar yo‘qolishi mumkin.">{ic("power")}O‘chirish</button>
+<button type="button" class="btn sm ghost" data-cmd="cancel" data-on="1" title="60 soniya ichida bosilsa — o‘chirish bekor bo‘ladi">✋ Bekor qilish</button></div>
+<div class="sub mt" id="mWol"></div>
 <div id="mToast" class="toast" hidden></div>
 <div class="lvh"><b>{ic("desktop")}Jonli ekran</b><span class="sub" id="lvSt">Ulanmoqda…</span>
 <a class="btn sm ghost" id="lvRec" href="/screentime/rec" title="Kun davomidagi ekran yozuvi — orqaga qaytarib ko‘rish">⏪ Yozuv</a>
@@ -2305,7 +2479,10 @@ def live_data():
         shot = SHOTS.get(r["id"])
         cls = {"🟢": "g", "🟡": "y", "🔒": "y", "⛔": "r", "⏳": "y"}.get(em, "")
         seen = datetime.fromtimestamp(r["last_seen"], TZ).strftime("%d.%m %H:%M:%S") if r["last_seen"] else "—"
+        w = wol_status(r)
         out.append({"id": r["id"], "tg": r["tg_id"], "name": r["ename"] or "?", "pc": r["pc"], "user": r["winuser"] or "",
+                    "wol": {"ok": w["ok"], "kind": w["kind"], "ready": w.get("ready", False), "text": w["text"]},
+                    "waking": wake_pending(r["id"]),
                     "em": em, "txt": txt, "cls": cls, "online": on, "blocked": bool(r["blocked"]),
                     "msg": r["block_msg"] or "", "app": app_label(n.get("app")) if on and n.get("app") else "",
                     "title": site_of(n.get("title", "")) if on and n.get("title") else "",
@@ -2358,6 +2535,17 @@ def detail_data(tg_id, day):
 def do_cmd(f):
     """Dashboard buyrug'i. -> (natija kodi, matn)."""
     cmd, pc, arg = f.get("cmd", ""), f.get("pc", ""), f.get("arg", "")
+    if cmd == "wake":                                   # masofadan yoqish (yoniq qo'shni kompyuter orqali)
+        if pc == "all":
+            ok, bad = wake_all(notify=0)
+            log("DASHBOARD PC all wake", ok, bad)
+            return "cmd_ok", (f"⏻ {ok} ta kompyuterga yoqish signali yuborildi"
+                              + (f", {bad} tasini yoqib bo‘lmaydi (Wi‑Fi / agent eski / yoniq qo‘shni yo‘q)" if bad else ""))
+        if not pc.isdigit():
+            return "pc_none", "Kompyuter topilmadi"
+        ok, text = wake_pc(int(pc), notify=0)
+        log("DASHBOARD PC", pc, "wake", ok)
+        return ("cmd_ok" if ok else "cmd_bad"), text
     if cmd not in CMD_LABEL and cmd not in ("block", "unblock"):
         return "cmd_bad", "Buyruq noto‘g‘ri"
     if cmd == "msg" and not arg.strip():
@@ -2437,6 +2625,7 @@ const dlg=$('#dPc');let cur=null,lastShot={},timer=null;
 // ---- Ekranlar devori: har kompyuter — jonli kichik ekran (2 soniyada bir kadr) ----
 const WALL={};   // id -> {el, seq, run}
 function tileHTML(p){return `<div class="scr" data-act="fs"><img alt=""><div class="off">${p.online?'Ekran ulanmoqda…':'Oflayn'}</div>
+<button type="button" class="wk" data-act="wake" hidden>⚡ Yoqish</button>
 <span class="st ${p.cls}"><i class="sd"></i><em></em></span></div>
 <div class="wt"><div class="wn"><b></b><div class="sub ttl wa"></div></div>
 <a class="ibtn" data-act="stat" title="Statistika">${IC.chart}</a><button type="button" class="ibtn" data-act="mng" title="Boshqarish">${IC.lock}</button></div>`}
@@ -2444,8 +2633,15 @@ function updTile(w,p){const el=w.el;el.classList.toggle('blk',p.blocked);el.clas
  el.querySelector('.wn b').textContent=p.name;el.querySelector('.st').className='st '+p.cls;el.querySelector('.st em').textContent=p.txt;
  el.querySelector('.wa').textContent=p.online?((p.corp?p.corp.name+' · ':'')+(p.title||p.app||'')):'oflayn';
  el.querySelector('[data-act=stat]').href='/screentime/hodim?u='+p.tg+'&d='+DAY;
- if(!p.online){el.querySelector('.off').textContent='Oflayn';el.classList.remove('on')}
+ if(!p.online){el.querySelector('.off').textContent=p.waking?'⏳ Yoqilmoqda…':'Oflayn';el.classList.remove('on')}
+ const wk=el.querySelector('.wk');wk.hidden=p.online||!(p.wol&&p.wol.ok)||DAY!==TODAY||p.waking;
+ wk.title=p.wol?p.wol.text:'';
  if(p.online&&!w.run&&DAY===TODAY)wallLoop(p.id)}
+async function wakeId(id,btn){if(btn)btn.disabled=true;
+ try{const r=await fetch('/dashboard/pc',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+  body:new URLSearchParams({csrf:CSRF,pc:String(id),cmd:'wake',ajax:'1'})});const j=await r.json();
+  if(!j.ok)alert(j.text||'Xato')}catch(e){alert('Yuborilmadi — sahifani yangilang (F5)')}
+ if(btn)btn.disabled=false;setTimeout(poll,500)}
 async function wallLoop(id){const w=WALL[id];if(!w||w.run)return;w.run=true;const im=w.el.querySelector('img');
  while(WALL[id]===w){const p=DATA.find(x=>x.id===id);if(!p||!p.online)break;
   if(dlg.open||FS.id!=null||document.visibilityState!=='visible'){await sleep(1500);continue}
@@ -2459,7 +2655,8 @@ function draw(){const t=$('#tiles');if(t){const ids=new Set(DATA.map(p=>p.id));
   for(const id in WALL)if(!ids.has(+id)){WALL[id].el.remove();delete WALL[id]}
   DATA.forEach(p=>{let w=WALL[p.id];if(!w){const el=document.createElement('div');el.className='wt-card glass';el.innerHTML=tileHTML(p);
    el.addEventListener('click',ev=>{const a=ev.target.closest('[data-act]');if(!a)return;
-    if(a.dataset.act==='fs')openFs(p.id);else if(a.dataset.act==='mng'){ev.preventDefault();openPc(p.id)}});
+    if(a.dataset.act==='wake'){ev.stopPropagation();wakeId(p.id,a)}
+    else if(a.dataset.act==='fs')openFs(p.id);else if(a.dataset.act==='mng'){ev.preventDefault();openPc(p.id)}});
    t.appendChild(el);w=WALL[p.id]={el,seq:0,run:false}}updTile(w,p)})}
  if(cur!=null&&dlg.open)fill();if(FS.id!=null)fsInfo()}
 // ---- Butun ekran: bitta hodim ekrani, sifatli va tez ----
@@ -2506,6 +2703,10 @@ function fill(){const p=DATA.find(x=>x.id===cur);if(!p)return;
   if(!first){void b.offsetWidth;b.classList.add('morph')}}
  $('#mMsg').hidden=p.blocked;
  $('#mSeen').textContent='Oxirgi aloqa: '+p.seen;
+ $$('#dPc [data-on]').forEach(x=>x.hidden=!p.online);
+ $('#mWake').hidden=p.online||!(p.wol&&p.wol.ok);$('#mWake').textContent=p.waking?'⏳ Yoqilmoqda…':'⚡ Yoqish';
+ $('#mWake').disabled=!!p.waking;
+ $('#mWol').textContent=p.wol?'Masofadan yoqish: '+p.wol.text:'';
  const mc=$('#mCorp');mc.hidden=!p.corp;mc.innerHTML=corpLine(p.corp)}
 $('#mBlock').addEventListener('animationend',e=>e.currentTarget.classList.remove('morph'));
 function openPc(id){cur=id;$('#lvRec').href='/screentime/rec?id='+id;lastShot={};$('#mBlock').dataset.st='';
