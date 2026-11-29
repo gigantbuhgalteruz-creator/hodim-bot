@@ -163,6 +163,16 @@ if not db.execute("SELECT 1 FROM meta WHERE k='teams_v2'").fetchone():
     db.execute("UPDATE companies SET lead=(SELECT MIN(lead) FROM team_members t WHERE t.tg_id=companies.tg_id) "
                "WHERE lead IS NULL AND tg_id IN (SELECT tg_id FROM team_members GROUP BY tg_id HAVING COUNT(*)=1)")
     db.execute("INSERT INTO meta(k,v) VALUES('teams_v2', datetime('now'))")
+if not db.execute("SELECT 1 FROM meta WHERE k='stat_split'").fetchone():
+    # bir martalik: bitta "СТАТИСТИКА" ustuni -> yillik (12-oy davri) va oylik (qolgan davrlar)
+    db.execute("UPDATE OR IGNORE filings SET tax=CASE WHEN substr(period,6,2)='12' THEN 'stat_y' ELSE 'stat_m' END "
+               "WHERE tax='stat'")
+    db.execute("DELETE FROM filings WHERE tax='stat'")
+    db.execute("INSERT OR IGNORE INTO obligations(inn,tax,required,freq,source) "
+               "SELECT inn,'stat_y',required,freq,source FROM obligations WHERE tax='stat'")
+    db.execute("UPDATE OR IGNORE obligations SET tax='stat_m' WHERE tax='stat'")
+    db.execute("DELETE FROM obligations WHERE tax='stat'")
+    db.execute("INSERT INTO meta(k,v) VALUES('stat_split', datetime('now'))")
 db.commit()
 # Korxonalar ro'yxati faqat qo'lda to'ldiriladi (dashboard "+ Mijoz" yoki botda /firma).
 # active: 1 — bizning mijoz; 0 — karzinada (bildirishnoma kelmaydi, jadvalda yo'q; qaytarish yoki butunlay o'chirish mumkin).
@@ -813,15 +823,17 @@ def handle_report(e, body):
 TAXES = [("jshds", "JShDS / IJS", "Подоход И ЕСП"), ("inps", "INPS", "ИНПС"), ("nds", "QQS", "НДС"),
          ("div", "Dividend", "ДИВИДЕНД"), ("enp", "Aylanma (ENP)", "ЕНП"), ("prib", "Foyda", "ПРИБЫЛЬ"),
          ("imush", "Mol-mulk", "ИМУЩ."), ("zem", "Yer", "ЗЕМЛЯ"), ("voda", "Suv", "ВОДА"),
-         ("akciz", "Aksiz", "АКЦИЗ"), ("balans", "Balans", "Баланс"), ("finres", "Moliyaviy natija", "Фин. Резуль"),
-         ("stat", "Statistika", "СТАТИСТИКА")]
+         ("akciz", "Aksiz", "АКЦИЗ"), ("nedra", "Yer qa'ri", "НЕДРА"), ("balans", "Balans", "Баланс"),
+         ("finres", "Moliyaviy natija", "Фин. Резуль"),
+         ("stat_y", "Statistika (yillik)", "СТАТ. ЙИЛЛИК"), ("stat_m", "Statistika (oylik)", "СТАТ. ОЙЛИК")]
 TAX_NAME = {k: n for k, n, _ in TAXES}
 # soliq.uz hisobot nomi (kichik harf) -> kod. Tartib muhim: "дивиденд" "доходы" dan oldin tekshiriladi.
 TAX_MATCH = [("div", ("дивиденд",)), ("jshds", ("доходов физических", "доходы физических", "социальн", "ндфл")),
              ("inps", ("накопительн",)), ("nds", ("добавленн",)),
              ("enp", ("с оборота", "единого налогового", "единый налог")), ("prib", ("на прибыль",)),
              ("imush", ("имуществ",)), ("zem", ("земельн", "за землю")), ("voda", ("водн",)), ("akciz", ("акциз",)),
-             ("balans", ("баланс",)), ("finres", ("финансовых результат",)), ("stat", ("статист",))]
+             ("nedra", ("недр",)), ("balans", ("баланс",)), ("finres", ("финансовых результат",)),
+             ("stat_m", ("статист",))]   # yillik/oylik — record_filing'da davrga qarab ajratiladi
 RU_MONTHS = [("январ", 1), ("феврал", 2), ("март", 3), ("апрел", 4), ("май", 5), ("мая", 5), ("июн", 6),
              ("июл", 7), ("август", 8), ("сентябр", 9), ("октябр", 10), ("ноябр", 11), ("декабр", 12)]
 UZ_MONTHS = ["", "Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun", "Iyul", "Avgust", "Sentyabr", "Oktyabr",
@@ -876,6 +888,8 @@ def record_filing(inn, rec, sender, ts):
     if not inn or not tax or not rid.isdigit():
         return
     per = report_period(rec, ts)
+    if tax == "stat_m" and "год" in str(rec.get("Период") or "").lower():
+        tax = "stat_y"
     st = filing_status(rec.get("Состояние"), rec.get("Причина ошибки"))
     detail = json.dumps({"by": sender, "rec": rec}, ensure_ascii=False)   # soliq.uz dan kelgan hamma maydon
     with LOCK:
@@ -932,19 +946,21 @@ def name_key(s):
 
 # Soliq turining o'z chastotasi (korxona sozlamasidan ustun): foyda — chorakda (3,6,9,12-oy);
 # balans, moliyaviy natija — yilda bir marta (12-oy davri). Qolganlari — korxona majburiyatiga qarab.
-# statistika ("ym"): yillik — 12-oy davri (topshirilmasa alert); oylik — qo'lda to'ldiriladi, alert yo'q (katak bo'sh).
-TAX_FREQ = {"prib": "q", "balans": "y", "finres": "y", "stat": "ym"}
+# statistika (yillik va oylik, "man"): faqat qo'lda belgilanadi — hech qachon talab qilinmaydi, katakda "—".
+TAX_FREQ = {"prib": "q", "balans": "y", "finres": "y", "stat_y": "man", "stat_m": "man"}
 
 
 def tax_due_month(tax, month, freq):
     """Shu oy (davr) uchun bu hisobot talab qilinadimi (topshirilmasa "topshirilmagan" chiqadi)."""
     f = TAX_FREQ.get(tax, freq)
-    return month == 12 if f in ("y", "ym") else (month % 3 == 0 if f == "q" else True)
+    if f == "man":
+        return False
+    return month == 12 if f == "y" else (month % 3 == 0 if f == "q" else True)
 
 
 def tax_due(per, tax=None):
     """Davr hisobotining topshirish muddati: yillik (12-oy) foyda/balans/mol-mulk — keyingi yilning 1-marti."""
-    if per[5:7] == "12" and tax in ("prib", "balans", "finres", "stat", "imush"):
+    if per[5:7] == "12" and tax in ("prib", "balans", "finres", "stat_y", "imush"):
         return date(int(per[:4]) + 1, 3, 1)
     return period_due(per)
 
@@ -959,7 +975,8 @@ def make_cell(f, o, month, hist, overdue, tax=None):
     if expected:
         return {"st": "missing" if overdue else "pending", "expected": True}
     return {"st": None, "expected": False, "never": bool(o and not o["required"]),
-            "off": bool(o and o["required"] and not due_now), "freq": TAX_FREQ.get(tax, o["freq"] if o else "m")}
+            "off": bool(o and o["required"] and not due_now), "freq": TAX_FREQ.get(tax, o["freq"] if o else "m"),
+            "man": TAX_FREQ.get(tax) == "man"}
 
 
 def is_hist(per):
@@ -3294,9 +3311,9 @@ def cell_view(cell):
         info = "Hali topshirilmagan, muddat o'tmagan."
     if st == "note":
         text = cell.get("detail") or ""
-    elif st is None and cell.get("off") and cell.get("freq") == "ym":   # oylik statistika — qo'lda, alertsiz
-        text = ""
-        info = "Oylik statistika — qo'lda to'ldiriladi (eslatma yo'q). Yillik — dekabr davrida talab qilinadi"
+    elif st is None and cell.get("man") and not cell.get("never"):   # statistika — faqat qo'lda, alertsiz
+        text = "—"
+        info = "Statistika — qo'lda tanlanadi (bosing va holatini belgilang). Eslatma va qarz hisoblanmaydi"
     elif st is None and cell.get("off"):      # topshiradi, lekin bu oyda emas (choraklik / yillik)
         text = "—"
         info = ("Yillik hisobot — faqat dekabr davri uchun (yilda bir marta) topshiriladi"
@@ -3529,10 +3546,7 @@ hamma hisobotlar — har bir maydon bilan (oxirgi holati).</p>
 <div class="opts"><button data-v="ok" class="ok">топширилган</button><button data-v="na">йук</button>
 <button data-v="late" class="late">кечикиб топширилган</button><button data-v="wait" class="wait">текширувда</button>
 <button data-v="error" class="error">хато</button><button data-v="clear">↺ avtomatik / bo‘sh</button></div>
-<form><input placeholder="Boshqa matn yozing…" maxlength="120"><button>OK</button></form>
-<div class="sep">Bu korxona bu soliqni</div>
-<div class="opts"><button data-v="obl:req_m">har oy topshiradi</button><button data-v="obl:req_q">har chorakda</button>
-<button data-v="obl:never">umuman topshirmaydi</button></div></div>
+<form><input placeholder="Boshqa matn yozing…" maxlength="120"><button>OK</button></form></div>
 <div id="pick" hidden><div class="mh"></div><div class="opts"></div>
 <form><input placeholder="Boshqa matn yozing…" maxlength="40"><button>OK</button></form></div>
 <dialog id="dRt" class="wide rtd"><h3 id="rtT"></h3><div class="sub" id="rtS"></div><div id="rtC"></div>
@@ -3876,7 +3890,6 @@ class Handler(BaseHTTPRequestHandler):
             log("ROLE", uid, role)
             with _PERF_LOCK:
                 _PERF["t"] = 0.0
-            send(OWNER, f"👤 {esc(emp_name(int(uid)))} — rol: <b>{ROLES[role]}</b>", owner_only=True)
             return self._redirect("role_ok")
         if path == "/dashboard/lead":
             if SESS_WHO.get(self._cookie(), "owner") != "owner":
@@ -3887,8 +3900,6 @@ class Handler(BaseHTTPRequestHandler):
             log("LEAD", uid, lid, on)
             with _PERF_LOCK:
                 _PERF["t"] = 0.0                               # jamoa o'zgardi — ballni qayta hisoblaymiz
-            send(OWNER, f"👥 {esc(emp_name(int(uid)))} — <b>{esc(emp_name(int(lid)))}</b> "
-                        + ("jamoasiga qo'shildi" if on else "jamoasidan chiqarildi"), owner_only=True)
             return self._redirect("lead_ok")
         if path == "/dashboard/add_employee":
             uid, name = f.get("tg_id", "").strip(), " ".join(f.get("name", "").split())[:80]
@@ -3937,13 +3948,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not inns:
                     return self._redirect("tr_none")
                 moved = transfer_companies(int(frm), to_uid, day, inns)
-                send(OWNER, f"⇄ Dashboard: {len(moved)} ta korxona {fmt_day(day)} dan "
-                            f"{esc(emp_name(int(frm)))} → {esc(emp_name(to_uid) if to_uid else 'hech kimga')}")
+                # Dashboardda o'zi qilgan o'zgarish — Telegram'ga takror xabar yuborilmaydi, faqat logga yoziladi
+                log("TRANSFER", frm, "->", to_uid, day, len(moved))
                 return self._redirect("tr_ok")
             name = emp_name(int(frm))
             moved = fire_employee(int(frm), to_uid, day)
-            send(OWNER, f"🚪 Dashboard: {esc(name)} ishdan bo'shatildi ({fmt_day(day)}), "
-                        f"{len(moved)} ta korxona → {esc(emp_name(to_uid) if to_uid else 'biriktirilmagan')}")
+            log("FIRE", frm, name, "->", to_uid, day, len(moved))
             return self._redirect("fire_ok")
         self._out(404, "not found", "text/plain")
 

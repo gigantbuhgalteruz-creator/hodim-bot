@@ -27,9 +27,10 @@ RU_MONTHS = [("январ", 1), ("феврал", 2), ("март", 3), ("апре
 # Excel ustun sarlavhasi (kichik harf) -> kod. Tartib muhim: birinchi mos kelgani olinadi.
 HEADERS = [("подоход", "jshds"), ("инпс", "inps"), ("ндс", "nds"), ("дивиденд", "div"), ("енп", "enp"),
            ("прибыл", "prib"), ("имущ", "imush"), ("земл", "zem"), ("вода", "voda"), ("акциз", "akciz"),
-           ("баланс", "balans"), ("фин", "finres"), ("статист", "stat"),
+           ("недр", "nedra"), ("баланс", "balans"), ("фин", "finres"), ("статист", "stat_m"),
            ("ходим", "staff"), ("1c", "c1"), ("1с", "c1"), ("инн", "inn")]
-TAX_CODES = {"jshds", "inps", "nds", "div", "enp", "prib", "imush", "zem", "voda", "akciz", "balans", "finres", "stat"}
+TAX_CODES = {"jshds", "inps", "nds", "div", "enp", "prib", "imush", "zem", "voda", "akciz", "nedra", "balans", "finres",
+             "stat_y", "stat_m"}
 
 
 def col_index(ref):

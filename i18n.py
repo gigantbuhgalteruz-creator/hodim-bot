@@ -338,6 +338,9 @@ T = [
     ("Balans", "Баланс", "Balance sheet"),
     ("Moliyaviy natija", "Фин. результаты", "Income statement"),
     ("INPS", "ИНПС", "INPS"),
+    ("Yer qa'ri", "Недра", "Subsoil use"),
+    ("Statistika (yillik)", "Статистика (годовая)", "Statistics (annual)"),
+    ("Statistika (oylik)", "Статистика (месячная)", "Statistics (monthly)"),
     # --- Screen time
     ("Hozir onlayn", "Сейчас онлайн", "Online now"),
     ("O'rtacha faol vaqt", "Среднее активное время", "Average active time"),
