@@ -3084,6 +3084,10 @@ td.rt.gC{color:#c2410c;background:rgba(251,146,60,.18)}td.rt.gD,td.rt.gE{color:#
 td.per{font-weight:600;color:var(--ink);white-space:nowrap}
 td.del{padding:0 4px}td.del button{border:0;background:none;color:var(--mut);cursor:pointer;font-size:16px;width:28px;height:28px;border-radius:50%}
 td.del button:hover{background:var(--r-bg);color:var(--r)}
+td.del{white-space:nowrap}td.del form{display:inline}
+td.del button.edt:hover{background:var(--acc-soft);color:var(--acc)}
+#dEdit .inn{font-size:13px;color:var(--mut);margin:-8px 0 12px}
+#dEdit .err{color:var(--r);font-size:13px;margin:4px 0 0}
 #menu,#pick{position:fixed;z-index:50;width:290px;max-width:calc(100vw - 16px);padding:12px;border-radius:16px;background:var(--dlg);
 border:1px solid var(--edge);box-shadow:0 20px 60px -15px var(--shadow)}
 #pick{width:240px}#pick .opts{grid-template-columns:1fr}
@@ -3176,6 +3180,28 @@ if($('th.nh .up')){
  addEventListener('keydown',e=>{if(!PICK||!e.altKey||(e.key!=='ArrowUp'&&e.key!=='ArrowDown'))return;
   if(document.activeElement&&document.activeElement.isContentEditable)return;e.preventDefault();moveRow(e.key==='ArrowDown')});
  selRow(null)}
+// ✎ Korxonani tahrirlash: nomi, faoliyat, hodim, rejim, 1C, kalit so'zlar, soliq turlari — bitta oynada
+let edInn=null;
+(function(){const sel=$('#eStaff');if(!sel)return;let h='<option value="">— biriktirilmagan</option>',grp=false;
+ PICKS.staff.forEach(([v,l])=>{if(v===null){h+=(grp?'</optgroup>':'')+'<optgroup label="'+l.replace(/"/g,'&quot;')+'">';grp=true}
+  else if(v!=='')h+='<option value="'+v+'">'+l.replace(/</g,'&lt;')+'</option>'});
+ sel.innerHTML=h+(grp?'</optgroup>':'')})();
+$$('td.del .edt').forEach(b=>b.onclick=e=>{e.stopPropagation();const tr=b.closest('tr'),inn=tr.dataset.inn,c=COS[inn];if(!c)return;
+ edInn=inn;const fm=$('#eForm');$('#eInn').textContent='INN '+inn;
+ ['name','activity','regime','c1','aliases'].forEach(k=>fm.elements[k].value=c[k]||'');
+ const sel=$('#eStaff');sel.value=c.staff;if(sel.value!==c.staff){const u=(c.staff||'').split('@')[0];
+  const o=[...sel.options].find(x=>x.value.split('@')[0]===u);sel.value=o?o.value:''}
+ sel.dataset.orig=sel.value;
+ $$('#eTax input').forEach(x=>{x.checked=c.taxes.includes(x.value);x.dataset.orig=x.checked?'1':''});
+ $('#eErr').hidden=true;$('#dEdit').showModal()});
+$('#eForm')&&($('#eForm').onsubmit=async e=>{e.preventDefault();const fm=e.target,btn=$('#eSave');
+ const data={kind:'edit',inn:edInn,name:fm.elements.name.value,activity:fm.elements.activity.value,regime:fm.elements.regime.value,
+  c1:fm.elements.c1.value,aliases:fm.elements.aliases.value,
+  taxes:$$('#eTax input').filter(x=>x.checked).map(x=>x.value).join(','),
+  taxes_touched:$$('#eTax input').filter(x=>(x.checked?'1':'')!==x.dataset.orig).map(x=>x.value).join(',')};
+ const sel=$('#eStaff');if(sel.value!==sel.dataset.orig)data.staff=sel.value;
+ btn.disabled=true;
+ try{await api(data);location.reload()}catch(x){btn.disabled=false}});
 // Matnli kataklar: bosing — yozing — Enter (Esc — bekor)
 $$('td.ed').forEach(td=>{
  td.onclick=()=>{if(td.isContentEditable)return;closeMenu();td.dataset.old=td.textContent;td.contentEditable='true';td.focus();
@@ -3407,6 +3433,10 @@ def render_matrix(nav, flash=""):
                                        'title="Tanlangan korxonani bir qator tepaga (Alt+↑)" aria-label="Tepaga">▲</button>'
                                        '<button type="button" class="up" data-d="down" '
                                        'title="Tanlangan korxonani bir qator pastga (Alt+↓)" aria-label="Pastga">▼</button></span>')
+    req_tax = {}                                   # ✎ Tahrirlash oynasi uchun: korxona topshiradigan soliq turlari
+    for o in q("SELECT inn, tax FROM obligations WHERE required=1"):
+        req_tax.setdefault(o["inn"], []).append(o["tax"])
+    cos = {}
     for i, r in enumerate(m["rows"], 1):
         c = r["c"]
         tds, miss = [], False
@@ -3421,6 +3451,9 @@ def render_matrix(nav, flash=""):
             tds.append(f'<td class="ro" style="white-space:normal;min-width:180px">{esc(oth)}</td>')
         ld = c.get("lead")
         sv = f'{r["resp"]}@{"" if ld is None else ld}' if r["resp"] else ""
+        cos[c["inn"]] = {"name": c["name"] or "", "activity": c.get("activity") or "", "regime": c.get("regime") or "",
+                         "c1": c.get("c1") or "", "aliases": c.get("aliases") or "", "staff": sv,
+                         "taxes": req_tax.get(c["inn"], [])}
         staff_td = (f'<td class="pk" data-f="staff" data-v="{sv}" title="Bosing — hodimni tanlang">{esc(r["staff"])}'
                     + (f'<div class="sub">👥 {esc(emp_name(ld))}</div>' if ld is not None and r["resp"] else "") + '</td>')
         rp_td = (f'<td class="pk" data-f="regime" data-v="{esc(c.get("regime") or "")}">{esc(c.get("regime") or "")}</td>'
@@ -3440,7 +3473,8 @@ def render_matrix(nav, flash=""):
             f'1C baza nomi — vergul bilan. Shu so‘zlar oyna nomida ko‘rinsa, ish shu korxonaga yoziladi">'
             f'{esc(c.get("aliases") or "")}</td>'
             f'<td class="ed" data-f="note" style="min-width:160px">{esc(c.get("note") or "")}</td>'
-            f'<td class="del"><form class="hide" method="post" action="/dashboard/company">'
+            f'<td class="del"><button type="button" class="edt" title="Tahrirlash: nomi, hodim, soliq turlari…" '
+            f'aria-label="Tahrirlash">✎</button><form class="hide" method="post" action="/dashboard/company">'
             f'<input type="hidden" name="inn" value="{esc(c["inn"])}"><input type="hidden" name="act" value="hide">'
             f'<input type="hidden" name="p" value="{nav}"><input type="hidden" name="csrf" value="{CSRF}">'
             f'<button title="Karzinaga o‘tkazish" aria-label="Karzinaga">×</button></form></td></tr>')
@@ -3491,6 +3525,8 @@ def render_matrix(nav, flash=""):
              "regime": [(x, x) for x in REGIMES] + [("", "— bo‘sh")],
              "perk": [(x, x) for x in PERKS] + [("", "— bo‘sh")]}
     picks_js = json.dumps(picks).replace("<", "\\u003c")
+    cos_js = json.dumps(cos, ensure_ascii=False).replace("<", "\\u003c")
+    edit_taxes = "".join(f'<label><input type="checkbox" value="{k}"> {esc(x)}</label>' for k, _n, x in TAXES)
     emp_opts = "".join(f'<option value="{u}">{esc(n)}</option>' for u, n in emps)
     reg_opts = "".join(f'<option>{esc(x)}</option>' for x in REGIMES)
     perk_opts = "".join(f'<option>{esc(x)}</option>' for x in PERKS)
@@ -3558,6 +3594,20 @@ hamma hisobotlar — har bir maydon bilan (oxirgi holati).</p>
 “Qaytarish” — ro‘yxatga qaytadi; “Butunlay o‘chirish” — hamma ma’lumoti bilan o‘chadi.</p>
 <div class="trash"><table>{trash_rows or '<tr><td class="mut">Karzina bo‘sh</td></tr>'}</table></div>
 <div class="acts"><button type="button" class="btn ghost full" data-close>Yopish</button></div></dialog>
+<dialog id="dEdit"><h3>Korxonani tahrirlash</h3><div class="inn" id="eInn"></div>
+<form id="eForm" autocomplete="off">
+<label>Korxona nomi<input type="text" name="name" required maxlength="120"></label>
+<label>Faoliyat turi<input type="text" name="activity" maxlength="80"></label>
+<label>Hodim<select name="staff" id="eStaff"></select></label>
+<label>Солиқ режими<input type="text" name="regime" maxlength="40" list="dlReg"></label>
+<label>1C<input type="text" name="c1" maxlength="40"></label>
+<label>Chat / kalit so‘zlar <span class="sub">(Telegram guruh nomi, qisqa nom — vergul bilan)</span>
+<input type="text" name="aliases" maxlength="300"></label>
+<div class="sub">Topshiradigan hisobotlari <span class="sub">(belgisini olsangiz — “йук”, ya’ni topshirmaydi):</span></div>
+<div class="taxpick" id="eTax">{edit_taxes}</div>
+<div class="err" id="eErr" hidden></div>
+<div class="acts"><button type="button" class="btn ghost" data-close>Bekor</button><button class="btn" id="eSave">Saqlash</button></div>
+</form></dialog>
 <dialog id="dAdd"><h3>Yangi mijoz</h3>
 <form method="post" action="/dashboard/company" style="margin-top:14px">{hidden}<input type="hidden" name="act" value="add">
 <label>INN<input type="text" name="inn" required pattern="[0-9]{{9}}|[0-9]{{14}}" inputmode="numeric" placeholder="309497371"></label>
@@ -3569,7 +3619,8 @@ hamma hisobotlar — har bir maydon bilan (oxirgi holati).</p>
 <div class="sub">Har oy topshiradigan hisobotlari:</div><div class="taxpick">{tax_checks}</div>
 <div class="acts"><button type="button" class="btn ghost" data-close>Bekor</button><button class="btn">Qo‘shish</button></div>
 </form></dialog>
-<script>const PERIOD="{per}",NAV="{nav}",PERIOD_LABEL="{period_label(per)}",CSRF="{CSRF}",PICKS={picks_js};{MATRIX_JS}</script></body></html>"""
+<script>const PERIOD="{per}",NAV="{nav}",PERIOD_LABEL="{period_label(per)}",CSRF="{CSRF}",PICKS={picks_js},
+COS={cos_js};{MATRIX_JS}</script></body></html>"""
 
 
 def _csv_line(vals):
@@ -3630,6 +3681,31 @@ def matrix_api(f):
             db.executemany("UPDATE companies SET sort=? WHERE inn=?", [(n, x) for n, x in enumerate(order, 1)])
             db.commit()
         return {"ok": True, "moved": moved}
+    if kind == "edit":
+        # ✎ oynasi: hamma maydonlar birdaniga. Soliq turlari: faqat o'zgartirilganlari (taxes_touched) yoziladi —
+        # belgilansa "topshiradi" (davriyligi saqlanadi), belgisi olinsa "йук" (topshirmaydi).
+        if not q("SELECT 1 FROM companies WHERE inn=?", (inn,), one=True):
+            return {"ok": False, "error": "Korxona topilmadi — sahifani yangilang"}
+        name = " ".join(f.get("name", "").split())[:CO_FIELDS["name"]]
+        if not name:
+            return {"ok": False, "error": "Korxona nomi bo'sh bo'lmasin"}
+        vals = {k: " ".join(f.get(k, "").split())[:CO_FIELDS[k]] for k in ("activity", "regime", "c1", "aliases")}
+        q("UPDATE companies SET name=?, activity=?, regime=?, c1=?, aliases=? WHERE inn=?",
+          (name, vals["activity"], vals["regime"], vals["c1"], vals["aliases"], inn))
+        if "staff" in f:
+            res = matrix_api({"inn": inn, "p": per, "kind": "staff", "v": f.get("staff", "")})
+            if not res.get("ok"):
+                return res
+        want = {t for t in f.get("taxes", "").split(",") if t in TAX_NAME}
+        for t in {t for t in f.get("taxes_touched", "").split(",") if t in TAX_NAME}:
+            o = q("SELECT * FROM obligations WHERE inn=? AND tax=?", (inn, t), one=True)
+            q("INSERT OR REPLACE INTO obligations(inn,tax,required,freq,source) VALUES(?,?,?,?,'manual')",
+              (inn, t, 1 if t in want else 0, (o["freq"] if o and o["freq"] else "m")))
+        st._FIX.clear()
+        with _PERF_LOCK:
+            _PERF["t"] = 0.0
+        log("CO EDIT", inn, name)
+        return {"ok": True, "reload": True}
     if kind == "staff":
         # Hodim tanlandi ("uid@lead"; lead bo'sh — jamoasiz): shu davr boshidan (oyning 1-kunidan) korxona unga
         # biriktiriladi, tarix saqlanadi; korxona tanlangan jamoaga belgilanadi.
@@ -3691,9 +3767,9 @@ def matrix_api(f):
         q("DELETE FROM filings WHERE inn=? AND period=? AND tax=? AND source!='soliq'", (inn, per, tax))
         backfill_filings(inn)   # qo'lda belgi olib tashlansa — soliq.uz dagi holat qaytadi
     elif text:
-        st = text_status(text)
+        tst = text_status(text)          # ("st" emas — u screentime moduli nomi, funksiya ichida yopilib qolardi)
         q("INSERT OR REPLACE INTO filings(inn,period,tax,status,source,report_id,detail,ts) "
-          "VALUES(?,?,?,?,'manual',NULL,?,?)", (inn, per, tax, st, text if st == "note" else None, ts))
+          "VALUES(?,?,?,?,'manual',NULL,?,?)", (inn, per, tax, tst, text if tst == "note" else None, ts))
     else:
         return {"ok": False, "error": "Noto'g'ri tanlov"}
     cls, inner, info = cell_view(one_cell(inn, per, tax))
