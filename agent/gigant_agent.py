@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-VERSION = "2.0"
+VERSION = "2.1"
 STABLE_URL = "https://gigantbuxgalter.com"   # doimiy server manzili (Cloudflare tunnel, o'zgarmaydi)
 SAMPLE_SEC = 5          # necha soniyada bir tekshiriladi
 FLUSH_SEC = 10          # necha soniyada serverga yuboriladi (jonli jurnal uchun tez)
