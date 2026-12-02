@@ -3917,7 +3917,7 @@ $$('.sbtn').forEach(b=>b.onclick=()=>secShow($('#sec-'+b.dataset.sec).hidden?b.d
 secShow(ss.get('mx_sec')||'');
 // Moliya: jadvaldagi «Шартнома суммаси» ustunidan hisoblanadi — har bir summa saqlanganda qayta chiziladi
 const fmt=n=>String(Math.round(n)).replace(/\\B(?=(\\d{3})+(?!\\d))/g,' '),pc=x=>(x*100).toFixed(1).replace(/\\.0$/,'')+'%';
-let FG=ss.get('fin_g')||'50';if(!['50','80','dm'].includes(FG))FG='50';
+let FG=ss.get('fin_g')||'80';if(!['50','80','dm'].includes(FG))FG='50';
 function finData(){const pay=[],dm=[];let none=0;
  $$('#pane-sheet tbody tr[data-inn]').filter(tr=>!tr.classList.contains('gone')).forEach(tr=>{const v=tr.dataset.cs||'',
   it={name:tr.dataset.name,staff:tr.dataset.s&&tr.dataset.s!=='—'?tr.dataset.s:''};
@@ -4282,8 +4282,8 @@ hodimlar soliq.uz da “Отправить” bosgach katak o‘zi to‘ladi</p>
 <div class="kpi glass r"><span>Дармоедлар</span><b id="fDm">0</b></div>
 <div class="kpi glass o"><span>Summa yozilmagan</span><b id="fNone">0</b></div>
 </div>
-<div class="ftabs"><button type="button" class="ft on" data-g="50">Tushumning 50% i</button>
-<button type="button" class="ft" data-g="80">Tushumning 80% i</button>
+<div class="ftabs"><button type="button" class="ft on" data-g="80">Tushumning 80%</button>
+<button type="button" class="ft" data-g="50">Tushumning 50%</button>
 <button type="button" class="ft" data-g="dm">Дармоедлар</button></div>
 <div class="card glass fbox"><div id="fHead" class="fhead"></div><div id="fStrip" class="fstrip"></div><div id="fList"></div></div>
 </section>
