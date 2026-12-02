@@ -3917,7 +3917,7 @@ $$('.sbtn').forEach(b=>b.onclick=()=>secShow($('#sec-'+b.dataset.sec).hidden?b.d
 secShow(ss.get('mx_sec')||'');
 // Moliya: jadvaldagi «Шартнома суммаси» ustunidan hisoblanadi — har bir summa saqlanganda qayta chiziladi
 const fmt=n=>String(Math.round(n)).replace(/\\B(?=(\\d{3})+(?!\\d))/g,' '),pc=x=>(x*100).toFixed(1).replace(/\\.0$/,'')+'%';
-let FG=ss.get('fin_g')||'80';if(!['50','80','dm'].includes(FG))FG='50';
+let FG=ss.get('fin_g')||'80';if(!['80','dm'].includes(FG))FG='80';
 function finData(){const pay=[],dm=[];let none=0;
  $$('#pane-sheet tbody tr[data-inn]').filter(tr=>!tr.classList.contains('gone')).forEach(tr=>{const v=tr.dataset.cs||'',
   it={name:tr.dataset.name,staff:tr.dataset.s&&tr.dataset.s!=='—'?tr.dataset.s:''};
@@ -3939,21 +3939,17 @@ function finRender(){if(!$('#fSum'))return;const D=finData(),H=$('#fHead'),S=$('
   return}
  if(!D.tot){H.innerHTML='';S.innerHTML='';L.innerHTML='<div class="fempty">Hali summa yozilmagan. Jadvalning oxiridagi «Шартнома суммаси» '+
   'ustuniga har bir korxona oyiga qancha to‘lashini yozing — bu yer o‘zi hisoblanadi.</div>';return}
- // Har korxona bitta guruhda (takrorlanmaydi): kattadan kichikka — undan oldingilar jami <50% bo'lsa "50",
- // <80% bo'lsa "80" (keyingi 30%), qolganlari "20"
- let cum=0;D.pay.forEach((x,i)=>{x.g=cum<.5*D.tot-1e-6?'50':cum<.8*D.tot-1e-6?'80':'20';x.n=i+1;cum+=x.v;x.cu=cum});
- const G={'50':{c:'var(--acc)',t:'50% guruh'},'80':{c:'var(--y)',t:'80% guruh (50% dan keyingilar)'},'20':{c:'var(--n-bg)',t:'Qolganlar'}};
+ // Kattadan kichikka: undan oldingilar jami <80% bo'lsa — "80" guruh (tushumning 80% ini beradiganlar), qolganlari "20"
+ let cum=0;D.pay.forEach((x,i)=>{x.g=cum<.8*D.tot-1e-6?'80':'20';x.n=i+1;cum+=x.v;x.cu=cum});
+ const G={'80':{c:'var(--acc)',t:'80% guruh'},'20':{c:'var(--n-bg)',t:'Qolganlar'}};
  const sumG=g=>D.pay.filter(x=>x.g===g).reduce((s,x)=>s+x.v,0),cntG=g=>D.pay.filter(x=>x.g===g).length;
  const grp=D.pay.filter(x=>x.g===FG),gs=sumG(FG),sh=gs/D.tot;
- H.innerHTML=!grp.length?'Bu guruhda korxona yo‘q.':FG==='50'
-  ?`<b>${grp.length} ta korxona</b> (to‘layotganlarning ${pc(grp.length/D.pay.length)} i) umumiy oylik tushumning <b>${pc(sh)}</b> ini beradi — <b>${fmt(gs)} so‘m</b>`
-  :`50% guruhidan keyingi <b>${grp.length} ta korxona</b> yana <b>${pc(sh)}</b> beradi — <b>${fmt(gs)} so‘m</b>; `+
-   `50% guruhi bilan birga tushumning <b>${pc((gs+sumG('50'))/D.tot)}</b> i`;
- // Chiziq: 3 ta yaxlit bo'lak (50% guruh / 80% guruh / qolganlar) — korxonalarga bo'linmaydi
- S.innerHTML=['50','80','20'].map(g=>`<i title="${G[g].t}: ${fmt(sumG(g))} so‘m" style="width:${100*sumG(g)/D.tot}%;background:${G[g].c};`+
-   `opacity:${g===FG||g==='20'?1:.35}"></i>`).join('');
+ H.innerHTML=!grp.length?'Bu guruhda korxona yo‘q.':
+  `<b>${grp.length} ta korxona</b> (to‘layotganlarning ${pc(grp.length/D.pay.length)} i) umumiy oylik tushumning <b>${pc(sh)}</b> ini beradi — <b>${fmt(gs)} so‘m</b>`;
+ // Chiziq: 2 ta yaxlit bo'lak (80% guruh / qolganlar) — korxonalarga bo'linmaydi
+ S.innerHTML=['80','20'].map(g=>`<i title="${G[g].t}: ${fmt(sumG(g))} so‘m" style="width:${100*sumG(g)/D.tot}%;background:${G[g].c}"></i>`).join('');
  const mx=grp.length?grp[0].v:1;
- L.innerHTML='<div class="fleg">'+['50','80','20'].map(g=>`<span${g===FG?' style="color:var(--ink);font-weight:600"':''}><i style="background:${G[g].c}${g==='20'?';box-shadow:inset 0 0 0 1px var(--line)':''}"></i>`+
+ L.innerHTML='<div class="fleg">'+['80','20'].map(g=>`<span${g===FG?' style="color:var(--ink);font-weight:600"':''}><i style="background:${G[g].c}${g==='20'?';box-shadow:inset 0 0 0 1px var(--line)':''}"></i>`+
    `${G[g].t}: ${cntG(g)} ta — ${fmt(sumG(g))} so‘m (${pc(sumG(g)/D.tot)})</span>`).join('')+
   `<span><i style="background:var(--r)"></i>Дармоедлар: ${D.dm.length} ta</span></div>`+
   (grp.length?'<div class="frow hd"><span>#</span><span>Korxona</span><span></span><span style="text-align:right">Summa</span><span style="text-align:right">Ulushi</span><span style="text-align:right">Jami</span></div>'+
@@ -4283,7 +4279,6 @@ hodimlar soliq.uz da “Отправить” bosgach katak o‘zi to‘ladi</p>
 <div class="kpi glass o"><span>Summa yozilmagan</span><b id="fNone">0</b></div>
 </div>
 <div class="ftabs"><button type="button" class="ft on" data-g="80">Tushumning 80%</button>
-<button type="button" class="ft" data-g="50">Tushumning 50%</button>
 <button type="button" class="ft" data-g="dm">Дармоедлар</button></div>
 <div class="card glass fbox"><div id="fHead" class="fhead"></div><div id="fStrip" class="fstrip"></div><div id="fList"></div></div>
 </section>
