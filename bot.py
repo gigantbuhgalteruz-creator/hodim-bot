@@ -145,7 +145,9 @@ for _col, _typ in (("activity", "TEXT"), ("staff", "TEXT"), ("c1", "TEXT"), ("no
                    ("regime", "TEXT"), ("perk", "TEXT"), ("rating", "TEXT"), ("rating_ts", "TEXT"),
                    ("sort", "INTEGER"), ("active", "INTEGER DEFAULT 1"), ("aliases", "TEXT"),
                    ("lead", "INTEGER"),                     # korxona qaysi Bosh buxgalter jamoasiniki (NULL — jamoasiz)
-                   ("control", "INTEGER")):                 # Контроль: korxona ishini nazorat qiluvchi (odatda ZAM)
+                   ("muno", "INTEGER"), ("muno_ts", "TEXT"), ("muno_det", "TEXT"),   # my.soliq.uz "Муносабатлар": o'qilmagan xabarlar
+                   ("control", "INTEGER"),                  # Контроль: korxona ishini nazorat qiluvchi (odatda ZAM)
+                   ("contract", "TEXT")):                   # Шартнома суммаси: oylik summa (raqam) yoki "dm" — дармоед
     if _col not in {r[1] for r in db.execute("PRAGMA table_info(companies)")}:
         db.execute(f"ALTER TABLE companies ADD COLUMN {_col} {_typ}")
 for _col, _typ in (("role", "TEXT DEFAULT 'hodim'"), ("pw_hash", "TEXT"),      # rollar (hodim / bosh / zam / boshliq)
@@ -199,6 +201,18 @@ if not db.execute("SELECT 1 FROM meta WHERE k='rating_hist_v1'").fetchone():   #
                     min(100, int(_m.group(1))) if _m else None))
     db.execute("INSERT INTO meta(k,v) VALUES('rating_hist_v1', datetime('now'))")
     db.commit()
+# Kunlik ish hisoboti (hodim -> boshliq): body — yuborilgan ro'yxat, info — hafta/oy jamlanmasi uchun raqamlar (JSON).
+# Yubormagan hodim o'sha kuni ishga kelmagan hisoblanadi — qoida drep_since kunidan (funksiya qo'shilgan kunning
+# ertasidan) boshlab amal qiladi, shu kungacha hech kim jazolanmaydi.
+db.execute("CREATE TABLE IF NOT EXISTS daily_reports(tg_id INTEGER, day TEXT, ts TEXT, body TEXT, info TEXT, "
+           "PRIMARY KEY(tg_id, day))")
+# Haftalik / oylik ish hisoboti (hodim -> boshliq): kind 'w' | 'm', start — davr boshi (dushanba / oyning 1-kuni)
+db.execute("CREATE TABLE IF NOT EXISTS period_reports(tg_id INTEGER, kind TEXT, start TEXT, ts TEXT, body TEXT, "
+           "PRIMARY KEY(tg_id, kind, start))")
+db.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('drep_since', ?)",
+           ((datetime.now(TZ).date() + timedelta(days=1)).isoformat(),))
+db.commit()
+DREP_SINCE = db.execute("SELECT v FROM meta WHERE k='drep_since'").fetchone()["v"]
 
 
 def q(sql, args=(), one=False):
@@ -529,7 +543,8 @@ def add_violation(e, d, kind, detail):
     q("INSERT INTO violations(tg_id,day,kind,level,fine_pct,created) VALUES(?,?,?,?,?,?)",
       (e["tg_id"], d.isoformat(), kind, level, pct or 0, now().isoformat()))
 
-    what = "Kech qoldi" if kind == "late" else "Ishga kelmadi (video yubormadi)"
+    what = {"late": "Kech qoldi",
+            "noreport": "Ishga kelmagan hisoblandi (kunlik hisobot yuborilmadi)"}.get(kind, "Ishga kelmadi (video yubormadi)")
     period_txt = "bu oyda" if PERIOD == "month" else "jami"
     fine_txt = ""
     if pct:
@@ -1777,6 +1792,26 @@ def history_text(inn=None, uid=None):
 def handle_callback(cq):
     tg("answerCallbackQuery", callback_query_id=cq["id"])
     uid = cq.get("from", {}).get("id")
+    data0 = cq.get("data") or ""
+    if data0.startswith("drep:"):                      # hodim: kunlik hisobotni boshliqqa yuborish
+        return drep_submit(cq, data0[5:])
+    if data0.startswith(("rep:", "prep:", "rv:")):     # hodim: Hisobotlar -> kunlik / haftalik / oylik
+        e = emp(uid)
+        p0 = data0.split(":")
+        if not e:
+            return
+        if data0 == "rep:d":
+            return drep_ask(uid, e)
+        if data0 in ("rep:w", "rep:m"):
+            return prep_ask(uid, e, data0[4])
+        if p0[0] == "rv" and len(p0) == 3 and p0[1] in P_NAME:      # joriy <-> o'tgan davr
+            try:
+                return prep_ask(uid, e, p0[1], datetime.strptime(p0[2], "%Y-%m-%d").date())
+            except ValueError:
+                return
+        if p0[0] == "prep" and len(p0) == 3:
+            return prep_submit(cq, e, p0[1], p0[2])
+        return
     if not is_admin(uid):
         return
     _ctx.admin = uid            # tugma natijasi — faqat bosgan rahbarga
@@ -1836,6 +1871,460 @@ def _handle_callback(cq):
         send(OWNER, "Bekor qilindi.")
     elif data == "list":
         handle_owner("/list")
+    elif p[0] == "drepv" and len(p) == 3 and p[1].isdigit():      # boshliq: hodimning kunlik hisobotini ko'rish
+        r = q("SELECT body, ts FROM daily_reports WHERE tg_id=? AND day=?", (int(p[1]), p[2]), one=True)
+        send(OWNER, (r["body"] + f"\n\n📨 Yuborilgan: {r['ts'][11:16]}") if r else "Bu kun uchun hisobot yo'q.")
+
+
+# ---------------------------------------------------------------- kunlik ish hisoboti (hodim -> boshliq)
+# Hodim ish yakunida "📝 Kunlik hisobot" ni bosadi -> bot o'sha kungi ishlar ro'yxatini (screen time, dashboard:
+# korxonalar, soliq.uz hisobotlari) chiqaradi -> "📨 Boshliqqa yuborish". Yubormasa — o'sha kun ishga kelmagan.
+# Bu davomat/samaradorlik statistikasidan alohida bo'lim.
+DREP_BTN = "📝 Kunlik hisobot"        # eski tugma (yangilanmagan klaviaturalarda) — hali ishlaydi
+REP_BTN = "📝 Hisobotlar"             # hodim menyusi: bosilsa Kunlik / Haftalik / Oylik
+REP_KB = [[("📅 Kunlik", "rep:d"), ("🗓 Haftalik", "rep:w"), ("📆 Oylik", "rep:m")]]
+REP_HOW = f"«{REP_BTN}» → «📅 Kunlik»"
+DREP_REMIND = CFG.get("DREP_REMIND", "18:25")   # har ish kuni shu vaqtda hodimlarga kunlik hisobot eslatmasi
+DREP_WARN = "⚠️ <b>Agar hisobotni jo'natmasangiz bugun ishga kelmagan hisoblanasiz!</b>"
+
+
+def drep_build(tg_id, day):
+    """Hodimning bir kunlik ishlari ro'yxati -> (matn, raqamlar). Ma'lumot: agent (screen time) + soliq.uz skripti."""
+    lines = [f"📝 <b>Kunlik hisobot · {esc(emp_name(tg_id))}</b>", f"🗓 {fmt_day(day)}"]
+    info = {"active": 0, "co_mins": 0, "inns": [], "reps": 0}
+    try:
+        s = st.day_stats(day, tg_id).get(tg_id)
+    except Exception:
+        log("DREP stats", traceback.format_exc())
+        s = None
+    if s:
+        info["active"] = s["active"]
+        if s["span"]:
+            lines.append(f"🕘 Kompyuterda: {s['span'][0]} – {s['span'][1]}")
+        lines.append(f"⚡ Faol ish vaqti: <b>{st.dur(s['active'])}</b>"
+                     + (f" · ✅ ish ulushi {s['eff']}%" if s["eff"] is not None else ""))
+    else:
+        lines.append("🖥 Kompyuterdan ma'lumot yo'q (agent o'rnatilmagan yoki kompyuter o'chiq)")
+    # Korxonalar bo'yicha ish (dashboard "Faoliyat jurnali" bilan bir xil hisob)
+    try:
+        lg = st.activity_log(tg_id, day)
+    except Exception:
+        log("DREP log", traceback.format_exc())
+        lg = None
+    if lg and lg["companies"]:
+        where = {}
+        for sg in lg["segments"]:
+            if sg["company"] and sg["cat"] != "idle":
+                w = where.setdefault(sg["company"], [])
+                if sg["label"] not in w:
+                    w.append(sg["label"])
+        cos = lg["companies"]
+        info["co_mins"] = lg["co_mins"]
+        info["inns"] = [c["inn"] for c in cos]
+        lines += ["", f"🏢 <b>Korxonalar bo'yicha ish — {len(cos)} ta</b> (jami {lg['co_t']})"]
+        for i, c in enumerate(cos, 1):
+            src = ", ".join(where.get(c["name"], [])[:3])
+            lines.append(f"{i}. {'' if c['mine'] else '⚠️ '}{esc(c['name'])} — <b>{c['t']}</b>"
+                         f" <i>({c['first']}–{c['last']}{'; ' + esc(src) if src else ''})</i>")
+        if any(not c["mine"] for c in cos):
+            lines.append("<i>⚠️ — boshqa hodimga biriktirilgan korxona</i>")
+    # soliq.uz da shu kuni yuborilgan hisobotlar (skriptdan)
+    nxt = (datetime.strptime(day, "%Y-%m-%d").date() + timedelta(days=1)).isoformat()
+    reps = q("SELECT r.report_id, MIN(r.ts) ts, r.inn, r.company, r.data, c.name cname FROM reports r "
+             f"JOIN companies c ON c.inn=r.inn AND {LISTED.replace('active', 'c.active')} "
+             "WHERE r.tg_id=? AND r.ts>=? AND r.ts<? AND r.status NOT LIKE '%(sinov)%' "
+             "GROUP BY r.report_id ORDER BY ts", (tg_id, day, nxt))
+    if reps:
+        info["reps"] = len(reps)
+        lines += ["", f"📄 <b>soliq.uz ga yuborilgan hisobotlar — {len(reps)} ta</b>"]
+        for i, r in enumerate(reps, 1):
+            try:
+                rec = json.loads(r["data"] or "{}")
+            except Exception:
+                rec = {}
+            form = str(rec.get("Наименование") or "").strip()
+            per = " ".join(str(rec.get(k) or "").strip() for k in ("Период", "Год")).strip()
+            lines.append(f"{i}. {esc(r['cname'] or r['company'] or r['inn'])} — {esc(form[:70]) or 'hisobot'}"
+                         + (f" ({esc(per)})" if per else "") + f" · {r['ts'][11:16]}")
+    if s and s["apps"]:
+        lines += ["", "💻 <b>Dasturlar:</b> " + " · ".join(f"{esc(k)} {st.short(v[0])}" for k, v in st.top(s["apps"], 5))]
+    if not s and not reps and not (lg and lg["companies"]):
+        lines += ["", "Bugun qayd etilgan ish topilmadi."]
+    text = "\n".join(lines)
+    if len(text) > 3500:                    # Telegram: bitta xabar (tugma bilan) — 4096 belgigacha
+        text = text[:3500].rsplit("\n", 1)[0] + "\n…"
+    return text, info
+
+
+def drep_ask(uid, e):
+    """Hodim "📝 Kunlik hisobot" ni bosdi — bugungi ishlar ro'yxati + "Boshliqqa yuborish" tugmasi."""
+    if e["role"] == "boshliq":
+        return send(uid, "Siz boshliqsiz — kunlik hisobot talab qilinmaydi 🙂")
+    d = now().date()
+    day = d.isoformat()
+    body, _ = drep_build(uid, day)
+    done = q("SELECT ts FROM daily_reports WHERE tg_id=? AND day=?", (uid, day), one=True)
+    if done:
+        tail = (f"✅ Bugungi hisobot {done['ts'][11:16]} da boshliqqa yuborilgan.\n"
+                "Ish davom etgan bo'lsa — yangilangan ro'yxatni qayta yuborishingiz mumkin.\n\n" + DREP_WARN)
+        btn = "🔄 Qayta yuborish"
+    else:
+        tail = DREP_WARN + ("" if is_workday(d) else "\n🏖 Bugun dam olish kuni — hisobot ixtiyoriy.")
+        btn = "📨 Boshliqqa yuborish"
+    tg("sendMessage", chat_id=uid, text=body + "\n\n" + tail, parse_mode="HTML", disable_web_page_preview=True,
+       reply_markup=kb([[(btn, f"drep:{day}")]]))
+
+
+def drep_submit(cq, day):
+    """"Boshliqqa yuborish" bosildi: ro'yxat (shu paytdagi holati) saqlanadi, boshliqqa xabar boradi."""
+    uid = cq["from"]["id"]
+    e = emp(uid)
+    if not e:
+        return
+    t = now()
+    if day != t.date().isoformat():
+        return send(uid, f"⏰ Bu {fmt_day(day)} kungi hisobot — uning muddati o'tgan.\n"
+                         f"Bugungisi uchun {REP_HOW} ni bosing.")
+    body, info = drep_build(uid, day)
+    prev = q("SELECT 1 FROM daily_reports WHERE tg_id=? AND day=?", (uid, day), one=True)
+    q("INSERT OR REPLACE INTO daily_reports(tg_id,day,ts,body,info) VALUES(?,?,?,?,?)",
+      (uid, day, t.isoformat(), body, json.dumps(info)))
+    mid = (cq.get("message") or {}).get("message_id")
+    done = f"\n\n✅ <b>Boshliqqa yuborildi</b> · {t:%H:%M}"
+    if not (mid and tg("editMessageText", chat_id=uid, message_id=mid, text=body + done, parse_mode="HTML",
+                       disable_web_page_preview=True)):
+        send(uid, done.strip())
+    early = " <i>(ish vaqti tugashidan oldin)</i>" if is_workday(t.date()) and t < at(t.date(), WORK_END) else ""
+    what = "bugungi hisobotni qayta yubordi (yangilandi)" if prev else "bugungi hisobotni topshirdi"
+    # Boshliqqa — darhol to'liq ro'yxat bilan (alohida "ko'rish" tugmasisiz)
+    head = body.split("\n", 2)[2] if body.count("\n") >= 2 else ""      # sarlavha/sana qatorlari takrorlanmasin
+    send(OWNER, f"✅ <b>{esc(e['name'])}</b> {what}\n🗓 {fmt_day(day)} · {t:%H:%M}{early}\n" + head)
+    log("DREP submit", uid, day)
+
+
+# --- haftalik / oylik ish hisoboti (hodim o'zi yuboradi; "kelmagan" qoidasi faqat kunlikka tegishli)
+P_NAME = {"w": ("Haftalik", "hafta"), "m": ("Oylik", "oy")}
+
+
+def p_start(kind, d):
+    return d - timedelta(days=d.weekday()) if kind == "w" else d.replace(day=1)
+
+
+def p_prev(kind, a):
+    return a - timedelta(days=7) if kind == "w" else (a - timedelta(days=1)).replace(day=1)
+
+
+def p_end(kind, a):
+    return a + timedelta(days=6) if kind == "w" else month_range(a)[1]
+
+
+def p_label(kind, a):
+    return f"{a:%d.%m} – {p_end(kind, a):%d.%m.%Y}" if kind == "w" else f"{UZ_MONTHS[a.month]} {a.year}"
+
+
+def prep_build(tg_id, kind, a):
+    """Hodimning hafta/oy bo'yicha ishlari: kunlik hisobotlar, faol vaqt, korxonalar, soliq.uz hisobotlari."""
+    today = now().date()
+    b = p_end(kind, a)
+    last = min(b, today)
+    e = emp(tg_id, active_only=False)
+    lines = [f"📝 <b>{P_NAME[kind][0]} hisobot · {esc(emp_name(tg_id))}</b>", f"🗓 {p_label(kind, a)}"]
+    # kunlik hisobotlar: nechta ish kuni topshirildi
+    since = datetime.strptime(DREP_SINCE, "%Y-%m-%d").date()
+    joined = datetime.strptime(((e["created"] if e else "") or "2000-01-01")[:10], "%Y-%m-%d").date()
+    sub = {r["day"] for r in q("SELECT day FROM daily_reports WHERE tg_id=? AND day>=? AND day<=?",
+                               (tg_id, a.isoformat(), b.isoformat()))}
+    need = [d for d in workdays(max(a, since, joined), last) if d < today or d.isoformat() in sub]
+    miss = [d for d in need if d.isoformat() not in sub]
+    if need:
+        lines.append(f"📅 Kunlik hisobotlar: <b>{len(need) - len(miss)}/{len(need)}</b> kun topshirildi"
+                     + (" · ❌ " + ", ".join(f"{d:%d.%m}" for d in miss[:10]) if miss else " ✅"))
+    # kompyuter va korxonalar — har kun bo'yicha (dashboard "Faoliyat jurnali" hisobi)
+    active, days_on, cos = 0, 0, {}
+    d = a
+    while d <= last:
+        day = d.isoformat()
+        try:
+            s = st.day_stats(day, tg_id).get(tg_id)
+            if s and s["active"] >= 60:
+                active += s["active"]
+                days_on += 1
+                for c in st.activity_log(tg_id, day)["companies"]:
+                    x = cos.setdefault(c["inn"], {"name": c["name"], "mins": 0, "days": 0, "mine": c["mine"]})
+                    x["mins"] += c["mins"]
+                    x["days"] += 1
+        except Exception:
+            log("PREP day", day, traceback.format_exc())
+        d += timedelta(days=1)
+    if days_on:
+        lines.append(f"⚡ Faol ish vaqti: <b>{st.dur(active)}</b> ({days_on} kun, o'rtacha {st.dur(active // days_on)})")
+    else:
+        lines.append("🖥 Kompyuterdan ma'lumot yo'q (agent o'rnatilmagan yoki kompyuter o'chiq)")
+    if cos:
+        tot = sum(c["mins"] for c in cos.values())
+        lines += ["", f"🏢 <b>Korxonalar bo'yicha ish — {len(cos)} ta</b> (jami {st.dur(tot * 60)})"]
+        for i, c in enumerate(sorted(cos.values(), key=lambda c: -c["mins"]), 1):
+            lines.append(f"{i}. {'' if c['mine'] else '⚠️ '}{esc(c['name'])} — <b>{st.dur(c['mins'] * 60)}</b>"
+                         f" <i>({c['days']} kun)</i>")
+        if any(not c["mine"] for c in cos.values()):
+            lines.append("<i>⚠️ — boshqa hodimga biriktirilgan korxona</i>")
+    reps = q("SELECT r.report_id, MIN(r.ts) ts, r.inn, r.company, r.data, c.name cname FROM reports r "
+             f"JOIN companies c ON c.inn=r.inn AND {LISTED.replace('active', 'c.active')} "
+             "WHERE r.tg_id=? AND r.ts>=? AND r.ts<? AND r.status NOT LIKE '%(sinov)%' "
+             "GROUP BY r.report_id ORDER BY ts", (tg_id, a.isoformat(), (b + timedelta(days=1)).isoformat()))
+    if reps:
+        lines += ["", f"📄 <b>soliq.uz ga yuborilgan hisobotlar — {len(reps)} ta</b>"]
+        for i, r in enumerate(reps, 1):
+            try:
+                rec = json.loads(r["data"] or "{}")
+            except Exception:
+                rec = {}
+            form = str(rec.get("Наименование") or "").strip()
+            per = " ".join(str(rec.get(k) or "").strip() for k in ("Период", "Год")).strip()
+            lines.append(f"{i}. {esc(r['cname'] or r['company'] or r['inn'])} — {esc(form[:60]) or 'hisobot'}"
+                         + (f" ({esc(per)})" if per else "") + f" · {r['ts'][8:10]}.{r['ts'][5:7]}")
+    if not need and not days_on and not cos and not reps:
+        lines += ["", "Bu davrda qayd etilgan ish topilmadi."]
+    text = "\n".join(lines)
+    if len(text) > 3500:
+        text = text[:3500].rsplit("\n", 1)[0] + "\n…"
+    return text
+
+
+def prep_ask(uid, e, kind, start=None):
+    """Hodim: haftalik/oylik ro'yxat + "Boshliqqa yuborish". Standart — joriy davr; davr boshida (dushanba /
+    oyning 1–3-kuni) o'tgani hali yuborilmagan bo'lsa — o'tgani. Joriy <-> o'tgan almashtirish tugmasi bor."""
+    if e["role"] == "boshliq":
+        return send(uid, "Siz boshliqsiz — hisobot talab qilinmaydi 🙂")
+    today = now().date()
+    cur = p_start(kind, today)
+    prv = p_prev(kind, cur)
+    sent = lambda s: q("SELECT ts FROM period_reports WHERE tg_id=? AND kind=? AND start=?",
+                       (uid, kind, s.isoformat()), one=True)
+    if start is None:
+        early = today.weekday() == 0 if kind == "w" else today.day <= 3
+        start = prv if early and not sent(prv) else cur
+    if start not in (cur, prv):
+        start = cur
+    body = prep_build(uid, kind, start)
+    done = sent(start)
+    btn = "🔄 Qayta yuborish" if done else "📨 Boshliqqa yuborish"
+    tail = (f"\n\n✅ Bu {P_NAME[kind][1]} hisoboti {done['ts'][8:10]}.{done['ts'][5:7]} {done['ts'][11:16]} da "
+            f"boshliqqa yuborilgan." if done else "") + "\n\n" + DREP_WARN
+    other = prv if start == cur else cur
+    olabel = ("⇄ O'tgan " if other == prv else "⇄ Shu ") + P_NAME[kind][1]
+    tg("sendMessage", chat_id=uid, text=body + tail, parse_mode="HTML", disable_web_page_preview=True,
+       reply_markup=kb([[(btn, f"prep:{kind}:{start.isoformat()}")], [(olabel, f"rv:{kind}:{other.isoformat()}")]]))
+
+
+def prep_submit(cq, e, kind, start):
+    uid = e["tg_id"]
+    if kind not in P_NAME:
+        return
+    try:
+        a = datetime.strptime(start, "%Y-%m-%d").date()
+    except ValueError:
+        return
+    cur = p_start(kind, now().date())
+    if a not in (cur, p_prev(kind, cur)):
+        return send(uid, f"⏰ Bu {P_NAME[kind][1]} hisobotining muddati o'tgan. «{REP_BTN}» dan yangisini oling.")
+    t = now()
+    body = prep_build(uid, kind, a)
+    prev = q("SELECT 1 FROM period_reports WHERE tg_id=? AND kind=? AND start=?", (uid, kind, start), one=True)
+    q("INSERT OR REPLACE INTO period_reports(tg_id,kind,start,ts,body) VALUES(?,?,?,?,?)",
+      (uid, kind, start, t.isoformat(), body))
+    mid = (cq.get("message") or {}).get("message_id")
+    done = f"\n\n✅ <b>Boshliqqa yuborildi</b> · {t:%d.%m %H:%M}"
+    if not (mid and tg("editMessageText", chat_id=uid, message_id=mid, text=body + done, parse_mode="HTML",
+                       disable_web_page_preview=True)):
+        send(uid, done.strip())
+    what = f"{P_NAME[kind][0].lower()} hisobotni " + ("qayta yubordi (yangilandi)" if prev else "topshirdi")
+    head = body.split("\n", 2)[2] if body.count("\n") >= 2 else ""
+    send(OWNER, f"✅ <b>{esc(e['name'])}</b> {what}\n🗓 {p_label(kind, a)} · yuborildi {t:%d.%m %H:%M}\n" + head)
+    log("PREP submit", uid, kind, start)
+
+
+def drep_expected(d):
+    """Shu kuni hisobot topshirishi kerak bo'lgan hodimlar (boshliq ozod; hali qo'shilmaganlar hisobga olinmaydi)."""
+    day = d.isoformat()
+    return [e for e in active_employees() if e["role"] != "boshliq" and (e["created"] or "")[:10] <= day]
+
+
+def drep_enforce(d):
+    """Kun tugadi (24:00 gacha yubormadi): hodim o'sha kuni ishga kelmagan hisoblanadi (ertasi 07:00 da belgilanadi)."""
+    day = d.isoformat()
+    if not is_workday(d) or day < DREP_SINCE:
+        return
+    for e in drep_expected(d):
+        uid = e["tg_id"]
+        if q("SELECT 1 FROM daily_reports WHERE tg_id=? AND day=?", (uid, day), one=True):
+            continue
+        r = q("SELECT status FROM checkins WHERE tg_id=? AND day=?", (uid, day), one=True)
+        if r and r["status"] == "absent":         # video ham yo'q — allaqachon "kelmadi"
+            continue
+        if r:
+            q("UPDATE checkins SET status='absent' WHERE tg_id=? AND day=?", (uid, day))
+        else:
+            q("INSERT INTO checkins(tg_id,day,ts,status) VALUES(?,?,?,?)", (uid, day, now().isoformat(), "absent"))
+        if ABSENT_IS_VIOLATION:
+            q("DELETE FROM violations WHERE tg_id=? AND day=? AND kind='late'", (uid, day))   # kech qolish -> kelmadi
+            add_violation(e, d, "noreport", f"{d:%d.%m.%Y} kungi ish hisoboti boshliqqa yuborilmadi")
+        log("DREP missed", uid, day)
+
+
+def drep_remind(d, final=False):
+    """Har ish kuni 18:25 da (va 21:00 da yana bir marta) hali yubormaganlarga kunlik hisobot eslatmasi
+    (tugmasi bilan — bossa darhol ro'yxat chiqadi). Haftalik/oylik uchun eslatma yo'q."""
+    day = d.isoformat()
+    if not is_workday(d) or day < DREP_SINCE:
+        return
+    for e in drep_expected(d):
+        if q("SELECT 1 FROM daily_reports WHERE tg_id=? AND day=?", (e["tg_id"], day), one=True):
+            continue
+        tg("sendMessage", chat_id=e["tg_id"], parse_mode="HTML", reply_markup=kb([[("📅 Kunlik hisobot", "rep:d")]]),
+           text=("⏳ <b>Bugungi hisobot hali yuborilmadi!</b>\n" if final else
+                 "🔔 <b>Eslatma: bugungi ish hisobotini boshliqqa jo'nating!</b>\n")
+                + "Pastdagi «📅 Kunlik hisobot» tugmasini bosing va «📨 Boshliqqa yuborish» ni bosing.\n"
+                + "Bugun soat 24:00 gacha yubormasangiz, ishga kelmagan hisoblanasiz.")
+
+
+def drep_day_text(d):
+    """Rahbarga: shu kuni kim hisobot topshirdi / topshirmadi (+ ko'rish tugmalari)."""
+    day = d.isoformat()
+    subs = {r["tg_id"]: r for r in q("SELECT tg_id, ts FROM daily_reports WHERE day=?", (day,))}
+    exp = drep_expected(d)
+    done = sorted([e for e in exp if e["tg_id"] in subs], key=lambda e: subs[e["tg_id"]]["ts"])
+    miss = [e for e in exp if e["tg_id"] not in subs]
+    over = d < now().date()
+    lines = [f"📝 <b>Kunlik ish hisobotlari · {d:%d.%m.%Y}</b>"]
+    if not is_workday(d):
+        lines.append("🏖 Dam olish kuni — hisobot ixtiyoriy")
+    lines += ["", f"✅ <b>Topshirdi — {len(done)}</b>"] + \
+             [f"• {esc(e['name'])} — {subs[e['tg_id']]['ts'][11:16]}" for e in done]
+    if miss:
+        title = ("Topshirmadi — ishga kelmagan hisoblandi" if over and is_workday(d) and day >= DREP_SINCE
+                 else "Topshirmadi" if over else "Hali topshirmagan")
+        lines += ["", f"❌ <b>{title} — {len(miss)}</b>"] + [f"• {esc(e['name'])}" for e in miss]
+    if day < DREP_SINCE:
+        lines += ["", f"<i>“Yubormasa — kelmagan” qoidasi {fmt_day(DREP_SINCE)} dan amal qiladi.</i>"]
+    rows = [[(f"📄 {e['name'][:28]}", f"drepv:{e['tg_id']}:{day}")] for e in done]
+    return "\n".join(lines), rows
+
+
+def drep_period_text(title, a, b):
+    """Rahbarga: hafta/oy bo'yicha — kim necha kun topshirdi, qaysi kunlar topshirilmagan, jami ish."""
+    today = now().date()
+    since = datetime.strptime(DREP_SINCE, "%Y-%m-%d").date()
+    subs = {}
+    for r in q("SELECT tg_id, day, info FROM daily_reports WHERE day>=? AND day<=?", (a.isoformat(), b.isoformat())):
+        subs.setdefault(r["tg_id"], {})[r["day"]] = json.loads(r["info"] or "{}")
+    lines = [f"📝 <b>{title}</b>", f"🗓 {a:%d.%m} – {b:%d.%m.%Y}"]
+    pkind = "w" if (b - a).days == 6 and a.weekday() == 0 else "m" if a.day == 1 else ""
+    psent = {r["tg_id"]: r["ts"] for r in q("SELECT tg_id, ts FROM period_reports WHERE kind=? AND start=?",
+                                            (pkind, a.isoformat()))} if pkind else {}
+    rows, tot_need, tot_done = [], 0, 0
+    for e in active_employees():
+        if e["role"] == "boshliq":
+            continue
+        mine = subs.get(e["tg_id"], {})
+        start = max(a, since, datetime.strptime((e["created"] or "2000-01-01")[:10], "%Y-%m-%d").date())
+        # o'tgan ish kunlari + bugun (bugun faqat topshirgan bo'lsa — kun hali tugamagan)
+        need = [d for d in workdays(start, min(b, today)) if d < today or d.isoformat() in mine]
+        done = [d for d in need if d.isoformat() in mine]
+        miss = [d for d in need if d.isoformat() not in mine]
+        extra = [k for k in mine if k not in {d.isoformat() for d in need}]      # dam olish kuni / qoida oldidan
+        vals = list(mine.values())
+        rows.append((e, need, done, miss, vals, extra))
+        tot_need += len(need)
+        tot_done += len(done)
+    if tot_need:
+        lines.append(f"Jami topshirilgan: <b>{tot_done} / {tot_need}</b> ({round(100 * tot_done / tot_need)}%)")
+    rows.sort(key=lambda r: (not r[1], -(len(r[2]) / len(r[1]) if r[1] else 0), r[0]["name"]))
+    for e, need, done, miss, vals, extra in rows:
+        pct = round(100 * len(done) / len(need)) if need else None
+        dot = "⚪" if pct is None else ("🟢" if pct == 100 else "🟡" if pct >= 80 else "🔴")
+        lines += ["", f"{dot} <b>{esc(e['name'])}</b> — {len(done)}/{len(need)} kun topshirdi"
+                      + (f" (+{len(extra)} qo'shimcha)" if extra else "")]
+        if vals:
+            inns = {i for v in vals for i in v.get("inns", [])}
+            co = sum(v.get("co_mins", 0) for v in vals)
+            act = sum(v.get("active", 0) for v in vals)
+            reps = sum(v.get("reps", 0) for v in vals)
+            lines.append(f"      🏢 {len(inns)} ta korxona · {st.dur(co * 60)}"
+                         + (f" · 📄 {reps} ta soliq hisoboti" if reps else "") + f" · ⚡ {st.dur(act)} faol")
+        if miss:
+            lines.append("      ❌ Topshirilmagan: " + ", ".join(f"{d:%d.%m}" for d in miss[:15])
+                         + (" …" if len(miss) > 15 else ""))
+        if pkind:
+            ts = psent.get(e["tg_id"])
+            lines.append(f"      📨 {P_NAME[pkind][0]} hisoboti: "
+                         + (f"yuborgan ({ts[8:10]}.{ts[5:7]} {ts[11:16]})" if ts else "yubormagan"))
+    if not rows:
+        lines += ["", "Hodimlar yo'q."]
+    if b >= since > a:
+        lines += ["", f"<i>Hisobot talabi {since:%d.%m.%Y} dan boshlangan.</i>"]
+    return "\n".join(lines)
+
+
+def drep_morning(d):
+    """Ish kuni ertalab rahbarga: oldingi ish kunining hisobotlari; yangi hafta/oy boshlansa — o'tganining jamlanmasi."""
+    pw = prev_workday(d - timedelta(days=1))
+    if pw.isoformat() < DREP_SINCE:
+        return
+    try:
+        text, rows = drep_day_text(pw)
+        send_kb(OWNER, text, rows) if rows else send(OWNER, text)
+        if week_range(pw) != week_range(d):
+            send(OWNER, drep_period_text("Haftalik ish hisobotlari", *week_range(pw)))
+        if (pw.year, pw.month) != (d.year, d.month):
+            send(OWNER, drep_period_text(f"Oylik ish hisobotlari · {UZ_MONTHS[pw.month]}", *month_range(pw)))
+    except Exception:
+        log("DREP morning", traceback.format_exc())
+
+
+def month_range(d):
+    a = d.replace(day=1)
+    return a, (a + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+
+
+def drep_owner_cmd(cmd, args):
+    """/kunlik [kecha|01.12.2026], /haftalik [otgan], /oylik [otgan]."""
+    d = now().date()
+    arg = (args[0].lower() if args else "")
+    if cmd in ("/kunlik", "/hisobot"):
+        if arg == "kecha":
+            day = prev_workday(d - timedelta(days=1))
+        elif arg:
+            iso = parse_day(arg)
+            if not iso:
+                return send(OWNER, "Sana noto'g'ri. Masalan: <code>/kunlik 01.12.2026</code>")
+            day = datetime.strptime(iso, "%Y-%m-%d").date()
+        else:
+            day = d
+        text, rows = drep_day_text(day)
+        return send_kb(OWNER, text, rows) if rows else send(OWNER, text)
+    if cmd == "/haftalik":
+        a, b = week_range(d - timedelta(days=7) if arg.startswith("o") else d)
+        return send(OWNER, drep_period_text("Haftalik ish hisobotlari", a, b))
+    if cmd == "/oylik":
+        a, b = month_range(d.replace(day=1) - timedelta(days=1) if arg.startswith("o") else d)
+        return send(OWNER, drep_period_text(f"Oylik ish hisobotlari · {UZ_MONTHS[a.month]}", a, b))
+    if cmd == "/hisobot_elon":
+        n = 0
+        for e in active_employees():
+            if e["role"] == "boshliq":
+                continue
+            n += tg("sendMessage", chat_id=e["tg_id"], parse_mode="HTML", reply_markup=emp_keyboard(),
+                    text=f"📢 <b>Yangi tartib: ish hisobotlari</b>\n\n"
+                         f"Pastda «{REP_BTN}» tugmasi bor. Bosganda 3 ta tanlov chiqadi:\n"
+                         f"📅 <b>Kunlik</b> — har kuni ish yakunida\n"
+                         f"🗓 <b>Haftalik</b> — haftaning oxirgi ish kunida\n"
+                         f"📆 <b>Oylik</b> — oyning oxirgi ish kunida\n\n"
+                         f"Bot qilgan ishlaringiz ro'yxatini chiqaradi. Tekshirib, «📨 Boshliqqa yuborish» ni "
+                         f"bosing.\n\n❗️ Kunlik hisobotni o'sha kuni soat 24:00 gacha yubormasangiz, o'sha kuni "
+                         f"ishga kelmagan hisoblanasiz.\nQoida {fmt_day(DREP_SINCE)} dan amal qiladi.") is not None
+        return send(OWNER, f"📢 E'lon {n} ta hodimga yuborildi (yangi tugma bilan).")
+    return False
 
 
 # ---------------------------------------------------------------- bot commands
@@ -1865,7 +2354,13 @@ Pastdagi tugmalar orqali ham ishlatish mumkin (/menu).
 /ipblok — bloklangan IP lar (blokdan chiqarish)
 (sana: 01.11.2026; yozilmasa — bugundan)
 
-<b>Hisobotlar</b>
+<b>Kunlik ish hisobotlari</b> (hodim yubormasa — o'sha kuni kelmagan)
+/kunlik [kecha | 01.12.2026] — kim topshirdi / topshirmadi
+/haftalik [otgan] — hafta bo'yicha
+/oylik [otgan] — oy bo'yicha
+/hisobot_elon — hodimlarga e'lon va yangi tugma
+
+<b>Davomat (statistika)</b>
 /today — bugungi davomat
 /week — shu hafta
 /month — shu oy
@@ -1889,7 +2384,12 @@ MENU = {
     "🏢 Korxonalar": ("Korxonalar", [[("➕ Hodimga biriktirish", "cmd:/firma"), ("⇄ Ko'chirish", "cmd:/kochir")],
                                     [("📜 Tarix", "cmd:/tarix"), ("📋 Topshirilmaganlar", "cmd:/qarz")],
                                     [("⏰ Soliq muddatlari", "cmd:/muddatlar")]]),
-    "📊 Davomat": ("Davomat va hisobotlar", [[("📅 Bugun", "cmd:/today"), ("🗓 Hafta", "cmd:/week"), ("📆 Oy", "cmd:/month")],
+    "📝 Hisobotlar": ("Kunlik ish hisobotlari (hodim yubormasa — o'sha kuni kelmagan hisoblanadi)",
+                     [[("📅 Bugun", "cmd:/kunlik"), ("⏪ Kecha", "cmd:/kunlik kecha")],
+                      [("🗓 Shu hafta", "cmd:/haftalik"), ("🗓 O'tgan hafta", "cmd:/haftalik otgan")],
+                      [("📆 Shu oy", "cmd:/oylik"), ("📆 O'tgan oy", "cmd:/oylik otgan")],
+                      [("📢 Hodimlarga e'lon (yangi tugma)", "cmd:/hisobot_elon")]]),
+    "📊 Davomat": ("Davomat va samaradorlik (statistika)", [[("📅 Bugun", "cmd:/today"), ("🗓 Hafta", "cmd:/week"), ("📆 Oy", "cmd:/month")],
                                             [("📈 Dashboard havolasi", "cmd:/dashboard")]]),
     "🖥 Kompyuterlar": ("Kompyuterlar (screen time)", [[("⏱ Bugungi screen time", "cmd:/screen"), ("📡 Hozir kim nima qilyapti", "cmd:/onlayn")],
                                                        [("⛔ Boshqarish (blok, xabar)", "cmd:/pc"), ("🧩 Agent o'rnatish", "cmd:/agent")]]),
@@ -1900,19 +2400,21 @@ HINTS = {"salary": "💰 Maosh: <code>/salary TG_ID SUMMA</code>\nMasalan: <code
                    "(TG_ID — 👥 Hodimlar → 📋 Ro'yxat da bor)",
          "forgive": "🙏 Oxirgi qoidabuzarlikni bekor qilish: <code>/forgive TG_ID</code>"}
 EMP_MENU = ["📊 Statistikam", "🔑 Skript kaliti", "🧩 Agent o'rnatish"]
-EMP_MENU_CMD = {"📊 Statistikam": "/me", "🔑 Skript kaliti": "/key", "🧩 Agent o'rnatish": "/agent"}
+EMP_MENU_CMD = {"📊 Statistikam": "/me", "🔑 Skript kaliti": "/key", "🧩 Agent o'rnatish": "/agent",
+                DREP_BTN: "/hisobot", REP_BTN: "/hisobotlar"}
 
 
 def admin_keyboard(boss=False):
-    rows = [["👥 Hodimlar", "🏢 Korxonalar"], ["📊 Davomat", "🖥 Kompyuterlar"], ["🔐 Xavfsizlik", "❓ Yordam"]]
+    rows = [["👥 Hodimlar", "🏢 Korxonalar"], ["📝 Hisobotlar", "📊 Davomat"], ["🖥 Kompyuterlar", "🔐 Xavfsizlik"],
+            ["❓ Yordam"]]
     if boss:
         rows.append(EMP_MENU[:2])        # boshliq — hodim sifatida ham
     return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
 
 def emp_keyboard():
-    """Oddiy hodim menyusi — statistika va skript kaliti (agent o'rnatish ko'rinmaydi)."""
-    return {"keyboard": [EMP_MENU[:2]], "resize_keyboard": True, "is_persistent": True}
+    """Oddiy hodim menyusi — hisobotlar, statistika va skript kaliti (agent o'rnatish ko'rinmaydi)."""
+    return {"keyboard": [[REP_BTN], EMP_MENU[:2]], "resize_keyboard": True, "is_persistent": True}
 
 
 def send_menu(chat, text, boss=False):
@@ -2074,6 +2576,8 @@ def handle_owner(text):
             lines.append("\n❔ <b>Biriktirilmagan firmalar</b>")
             lines += [f"   • {esc(c['name'] or '')} — {c['inn']}" for c in free]
         send(OWNER, "\n".join(lines))
+    elif cmd in ("/kunlik", "/hisobot", "/haftalik", "/oylik", "/hisobot_elon"):
+        drep_owner_cmd(cmd, args)
     elif cmd == "/today":
         send(OWNER, morning_text())
     elif cmd == "/week":
@@ -2171,7 +2675,8 @@ def handle_update(u):
 
 
 def _handle_message(msg, uid, text, admin):
-    if text in EMP_MENU_CMD:                 # hodim menyusi tugmalari -> buyruq
+    if text in EMP_MENU_CMD and not (admin and text in MENU):   # hodim menyusi tugmalari -> buyruq
+        # ("📝 Hisobotlar" rahbarda — o'z bo'limi, hodimda — Kunlik/Haftalik/Oylik)
         text = EMP_MENU_CMD[text]
     if admin and text in MENU:               # rahbar menyusi: bo'lim tugmasi -> shu bo'lim amallari
         return menu_section(uid, text)
@@ -2221,6 +2726,13 @@ def _handle_message(msg, uid, text, admin):
         return handle_video(msg, e)
     if "video" in msg:
         return send(uid, "❌ Oddiy video emas — <b>yumaloq video</b> (video xabar) yuboring.")
+    if text.startswith("/hisobotlar"):
+        if e["role"] == "boshliq":
+            return send(uid, "Siz boshliqsiz — hisobot talab qilinmaydi 🙂")
+        return tg("sendMessage", chat_id=uid, parse_mode="HTML", text="📝 <b>Qaysi hisobotni yuborasiz?</b>",
+                  reply_markup=kb(REP_KB))
+    if text.startswith("/hisobot"):
+        return drep_ask(uid, e)
     if text.startswith("/key"):
         return tg("sendMessage", chat_id=uid, text=script_help(e["api_key"]), parse_mode="HTML",
                   disable_web_page_preview=True, reply_markup=(admin_keyboard(True) if admin else emp_keyboard()))
@@ -2307,6 +2819,16 @@ def scheduler():
                     send(OWNER, morning_text())
                 if n >= at(d, WORK_END) and once(f"absent:{d}"):
                     mark_absent(d)
+                if n >= at(d, DREP_REMIND) and once(f"drep_rem1:{d}"):     # kunlik hisobot eslatmalari
+                    drep_remind(d)
+                if n >= at(d, "21:00") and once(f"drep_rem2:{d}"):
+                    drep_remind(d, final=True)
+                if n >= at(d, WORK_START) + timedelta(minutes=10) and once(f"drep_morning:{d}"):
+                    drep_morning(d)
+            y = d - timedelta(days=1)
+            # kechagi hisobot muddati 24:00 da tugagan; "kelmagan" deb belgilash (va xabarlar) — ertalab 07:00 da
+            if n.hour >= 7 and once(f"drep_enforce:{y}"):
+                drep_enforce(y)
                 last_wd = max(workdays(*week_range(d)))
                 if d == last_wd and n >= at(d, WORK_END) + timedelta(minutes=5) and once(f"weekly:{d}"):
                     a, b = week_range(d)
@@ -2602,6 +3124,7 @@ _IC = {
     "late": '<circle cx="12" cy="12" r="8.8"/><path d="M12 7.2V12l3.2 2"/>',
     "question": '<circle cx="12" cy="12" r="8.8"/><path d="M9.6 9.4a2.5 2.5 0 0 1 4.8.9c0 1.7-2.4 2.2-2.4 3.7M12 16.8v.1"/>',
     "chart": '<path d="M4 20h16M7 16.5V11M12 16.5V6.5M17 16.5v-4"/>',
+    "users": '<circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5c.6-3.2 2.9-5 5.5-5s4.9 1.8 5.5 5M15.5 5.2a3 3 0 0 1 0 5.6M17.5 14.6c1.6.6 2.7 2.2 3 4.9"/>',
     "building": '<path d="M4.5 20.5V5.2A1.2 1.2 0 0 1 5.7 4h7.6a1.2 1.2 0 0 1 1.2 1.2v15.3M14.5 9.5h3.8a1.2 1.2 0 0 1 1.2 1.2v9.8M3 20.5h18M8 8h3M8 11.5h3M8 15h3"/>',
 }
 EMOJI_IC = {"✅": "check", "⚠️": "warn", "⚠": "warn", "🗑": "trash", "↩": "undo", "📸": "camera", "⛔": "nosign",
@@ -3123,6 +3646,9 @@ td.x.note{background:var(--n-bg);color:var(--ink);font-weight:500;white-space:no
 tr.gone td{opacity:.6}
 td.rt{font-weight:700;font-size:13px;text-align:center;min-width:76px;letter-spacing:.02em;cursor:pointer}
 td.rt:hover{box-shadow:inset 0 0 0 2px rgba(249,115,22,.45)}
+td.mu{text-align:center;white-space:nowrap;font-size:12.5px;color:var(--mut)}
+td.mu.r{color:#b91c1c;background:rgba(239,68,68,.14);font-weight:700}td.mu.g{color:#15803d}
+td.mu .sub{font-weight:500;white-space:normal;max-width:200px}
 dialog.rtd{width:min(700px,calc(100vw - 32px))}
 .rtsvg{width:100%;height:auto;display:block;margin:14px 0 6px}
 .rtsvg text{font-size:11px;fill:var(--mut);font-family:inherit}.rtsvg .pv{font-size:12px;font-weight:700}
@@ -3189,6 +3715,35 @@ dialog.wide{width:min(640px,calc(100vw - 32px))}
 .trash{max-height:55vh;overflow:auto;margin-bottom:14px}.trash td{white-space:normal}
 .trash td.ta{text-align:right;white-space:nowrap}.trash td.ta form{display:inline-block;margin-left:6px}
 .btn.sm{padding:6px 12px;font-size:12px}.btn.danger{background:var(--r-bg);color:var(--r);box-shadow:none}
+.secbar{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:24px 0 0}
+.sbtn{font:inherit;font-weight:600;font-size:14px;display:inline-flex;align-items:center;gap:8px;padding:10px 18px;border-radius:999px;
+cursor:pointer;border:1px solid var(--edge);background:var(--glass);color:var(--ink);box-shadow:0 6px 20px -10px var(--shadow)}
+.sbtn:hover{color:var(--acc)}.sbtn.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+.sbtn b{font-weight:700;opacity:.85}.sbtn .ic{width:17px;height:17px}
+.sec{margin-top:14px}.kpis.fk{margin-top:0}
+.ftabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0 10px}
+.ft{font:inherit;font-weight:600;font-size:13px;border:1px solid var(--line);border-radius:999px;padding:7px 14px;cursor:pointer;
+background:var(--field);color:var(--mut)}.ft.on{background:var(--acc-soft);color:var(--acc);border-color:var(--acc)}
+.ft[data-g=dm].on{background:var(--r-bg);color:var(--r);border-color:var(--r)}
+.fbox{padding:16px 18px;max-height:none}
+.fhead{font-size:14px;margin-bottom:10px}.fhead b{font-weight:700}
+.fstrip{display:flex;height:14px;border-radius:99px;overflow:hidden;background:var(--n-bg);margin-bottom:6px}
+.fstrip i{display:block;height:100%}.fleg{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--mut);margin-bottom:14px}
+.fleg span{display:inline-flex;align-items:center;gap:6px}.fleg i{width:10px;height:10px;border-radius:3px;display:inline-block}
+.frow{display:grid;grid-template-columns:28px minmax(140px,280px) 1fr 120px 64px 70px;gap:10px;align-items:center;padding:6px 0;
+border-bottom:1px solid var(--line);font-size:13px}
+.frow:last-child{border-bottom:0}.frow .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.frow .nm small{display:block;font-weight:500;color:var(--mut);font-size:11.5px}
+.frow .bt{height:12px;border-radius:99px;background:var(--n-bg);overflow:hidden}.frow .bt i{display:block;height:100%;border-radius:99px;background:var(--acc)}
+.frow .sm{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}.frow .pc,.frow .cu{text-align:right;color:var(--mut);font-variant-numeric:tabular-nums}
+.frow.hd{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);font-weight:600}
+.dmg{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:8px}
+.dmg div{padding:9px 12px;border-radius:12px;background:var(--r-bg);font-size:13px;font-weight:600}
+.dmg small{display:block;color:var(--mut);font-weight:500;font-size:11.5px}
+.fempty{padding:24px 6px;text-align:center;color:var(--mut)}
+td.cs{text-align:right;font-weight:600;font-variant-numeric:tabular-nums;min-width:120px}
+td.cs.dm{color:var(--r);background:var(--r-bg);text-align:center}
+@media (max-width:640px){.frow{grid-template-columns:22px 1fr 96px 50px}.frow .bt,.frow .cu{display:none}}
 @media (max-width:640px){.wrap{padding:20px 16px 40px}h1{font-size:21px}.kpi b{font-size:24px}
 td.co,th.co{min-width:150px}td.x{min-width:92px}}
 """
@@ -3320,12 +3875,14 @@ menu.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>setCell(b.dataset.v))
 menu.querySelector('form').onsubmit=e=>{e.preventDefault();const t=menu.querySelector('input').value.trim();if(t)setCell('t:'+t)};
 // Ro'yxatdan tanlash: Ходимлар (bot hodimlari), Солиқ режими, Период
 const pick=$('#pick');let pcur=null;
-const PT={staff:'Ходимлар',control:'Контроль',regime:'Солиқ режими',perk:'Период'};
+const PT={staff:'Ходимлар',control:'Контроль',regime:'Солиқ режими',perk:'Период',contract:'Шартнома суммаси'};
 function closePick(){pick.hidden=true;if(pcur)pcur.classList.remove('sel');pcur=null}
 async function setPick(v){const td=pcur;if(!td)return;const f=td.dataset.f,inn=td.closest('tr').dataset.inn;
  try{const j=await api(f==='staff'?{kind:'staff',inn,v}:f==='control'?{kind:'control',inn,v}:{kind:'co',inn,field:f,v});
   if(j.reload){location.reload();return}
   if(COS[inn]&&f==='control')COS[inn].control=v;
+  if(f==='contract'){td.dataset.v=j.v;td.closest('tr').dataset.cs=j.v;td.classList.toggle('dm',j.v==='dm');td.textContent=j.text;
+   closePick();finRender();td.classList.add('saved');setTimeout(()=>td.classList.remove('saved'),1300);return}
   td.textContent=j.text;td.dataset.v=f==='control'?v:j.text;closePick();td.classList.add('saved');setTimeout(()=>td.classList.remove('saved'),1300)}catch(e){}}
 $$('td.pk').forEach(td=>td.onclick=e=>{e.stopPropagation();if(pcur===td)return closePick();closePick();closeMenu();pcur=td;td.classList.add('sel');
  const f=td.dataset.f;pick.querySelector('.mh').textContent=td.closest('tr').dataset.name+' · '+PT[f];
@@ -3335,7 +3892,12 @@ $$('td.pk').forEach(td=>td.onclick=e=>{e.stopPropagation();if(pcur===td)return c
   if(v===td.dataset.v&&v!=='')b.className='on';b.onclick=()=>setPick(v);box.appendChild(b)});
  if(f==='staff'&&PICKS.staff.filter(x=>x[0]).length<2){const s=document.createElement('div');s.className='sub';
   s.textContent='Botda hali hodim yo‘q — avval hodim qo‘shing.';box.prepend(s)}
- const fm=pick.querySelector('form');fm.hidden=f==='staff'||f==='control';fm.querySelector('input').value='';pick.hidden=false;
+ const fm=pick.querySelector('form'),pi=fm.querySelector('input');fm.hidden=f==='staff'||f==='control';
+ pi.value=f==='contract'&&/^\\d+$/.test(td.dataset.v)?td.dataset.v:'';
+ pi.placeholder=f==='contract'?'Oylik summa, masalan 1 500 000':'Boshqa matn yozing…';pi.inputMode=f==='contract'?'numeric':'text';
+ if(f==='contract'){const h=document.createElement('div');h.className='sub';h.style.margin='0 2px 6px';
+  h.textContent='Summa yozing (so‘m, oyiga) va Enter — yoki «Дармоед» ni tanlang';box.prepend(h)}
+ pick.hidden=false;if(f==='contract')setTimeout(()=>pi.focus(),0);
  const r=td.getBoundingClientRect(),w=pick.offsetWidth,h=pick.offsetHeight;
  let x=Math.min(r.left,innerWidth-w-8),y=r.bottom+4;if(y+h>innerHeight-8)y=Math.max(8,r.top-h-4);
  pick.style.left=Math.max(8,x)+'px';pick.style.top=y+'px'});
@@ -3348,6 +3910,58 @@ $$('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 $$('form.hide').forEach(f=>f.onsubmit=()=>confirm('Korxona karzinaga o‘tkazilsinmi?\\nU haqida botga xabar kelmaydi. Karzinadan qaytarish mumkin.'));
 $$('form.purge').forEach(f=>f.onsubmit=()=>confirm('Korxona BUTUNLAY o‘chirilsinmi?\\nJadvaldagi belgilari, hisobotlari va tarixi o‘chadi. Qaytarib bo‘lmaydi.'));
 $('#trashBtn')&&($('#trashBtn').onclick=()=>$('#dTrash').showModal());
+// Moliya / Hodimlar tugmalari: bittasi ochiladi, yana bosilsa yopiladi
+function secShow(s){$$('.sbtn').forEach(b=>b.classList.toggle('on',b.dataset.sec===s));
+ $$('.sec').forEach(x=>x.hidden=x.id!=='sec-'+s);ss.set('mx_sec',s||'')}
+$$('.sbtn').forEach(b=>b.onclick=()=>secShow($('#sec-'+b.dataset.sec).hidden?b.dataset.sec:''));
+secShow(ss.get('mx_sec')||'');
+// Moliya: jadvaldagi «Шартнома суммаси» ustunidan hisoblanadi — har bir summa saqlanganda qayta chiziladi
+const fmt=n=>String(Math.round(n)).replace(/\\B(?=(\\d{3})+(?!\\d))/g,' '),pc=x=>(x*100).toFixed(1).replace(/\\.0$/,'')+'%';
+let FG=ss.get('fin_g')||'50';if(!['50','80','dm'].includes(FG))FG='50';
+function finData(){const pay=[],dm=[];let none=0;
+ $$('#pane-sheet tbody tr[data-inn]').filter(tr=>!tr.classList.contains('gone')).forEach(tr=>{const v=tr.dataset.cs||'',
+  it={name:tr.dataset.name,staff:tr.dataset.s&&tr.dataset.s!=='—'?tr.dataset.s:''};
+  if(v==='dm')dm.push(it);else if(/^\\d+$/.test(v)&&+v>0){it.v=+v;pay.push(it)}else none++});
+ pay.sort((a,b)=>b.v-a.v);return {pay,dm,none,tot:pay.reduce((s,x)=>s+x.v,0)}}
+function finRender(){if(!$('#fSum'))return;const D=finData(),H=$('#fHead'),S=$('#fStrip'),L=$('#fList');
+ $('#fSum').textContent=fmt(D.tot);
+ $('#fSumS').textContent=D.pay.length?'o‘rtacha '+fmt(D.tot/D.pay.length)+' so‘m / korxona':'';
+ $('#fPay').textContent=D.pay.length;$('#fDm').textContent=D.dm.length;$('#fNone').textContent=D.none;
+ $('#finTot').textContent=D.tot?'· '+fmt(D.tot):'';
+ $$('.ft').forEach(b=>b.classList.toggle('on',b.dataset.g===FG));
+ if(FG==='dm'){const all=D.pay.length+D.dm.length+D.none||1;
+  H.innerHTML=D.dm.length?`<b>${D.dm.length} ta дармоед</b> korxona — bizga deyarli foyda keltirmayapti (jami korxonalarning ${pc(D.dm.length/all)} i)`
+   :'Дармоед deb belgilangan korxona yo‘q. Jadvalda «Шартнома суммаси» katagini bosib «Дармоед» ni tanlang.';
+  S.innerHTML=`<i style="width:${100*D.pay.length/all}%;background:var(--g)"></i><i style="width:${100*D.dm.length/all}%;background:var(--r)"></i>`;
+  L.innerHTML=`<div class="fleg"><span><i style="background:var(--g)"></i>To‘layotganlar ${D.pay.length}</span>`+
+   `<span><i style="background:var(--r)"></i>Дармоедлар ${D.dm.length}</span><span><i style="background:var(--n-bg)"></i>Summa yozilmagan ${D.none}</span></div>`+
+   (D.dm.length?'<div class="dmg">'+D.dm.map(x=>`<div>${E(x.name)}<small>${E(x.staff||'hodim biriktirilmagan')}</small></div>`).join('')+'</div>':'');
+  return}
+ if(!D.tot){H.innerHTML='';S.innerHTML='';L.innerHTML='<div class="fempty">Hali summa yozilmagan. Jadvalning oxiridagi «Шартнома суммаси» '+
+  'ustuniga har bir korxona oyiga qancha to‘lashini yozing — bu yer o‘zi hisoblanadi.</div>';return}
+ // Har korxona bitta guruhda (takrorlanmaydi): kattadan kichikka — undan oldingilar jami <50% bo'lsa "50",
+ // <80% bo'lsa "80" (keyingi 30%), qolganlari "20"
+ let cum=0;D.pay.forEach((x,i)=>{x.g=cum<.5*D.tot-1e-6?'50':cum<.8*D.tot-1e-6?'80':'20';x.n=i+1;cum+=x.v;x.cu=cum});
+ const G={'50':{c:'var(--acc)',t:'50% guruh'},'80':{c:'var(--y)',t:'80% guruh (50% dan keyingilar)'},'20':{c:'var(--n-bg)',t:'Qolganlar'}};
+ const sumG=g=>D.pay.filter(x=>x.g===g).reduce((s,x)=>s+x.v,0),cntG=g=>D.pay.filter(x=>x.g===g).length;
+ const grp=D.pay.filter(x=>x.g===FG),gs=sumG(FG),sh=gs/D.tot;
+ H.innerHTML=!grp.length?'Bu guruhda korxona yo‘q.':FG==='50'
+  ?`<b>${grp.length} ta korxona</b> (to‘layotganlarning ${pc(grp.length/D.pay.length)} i) umumiy oylik tushumning <b>${pc(sh)}</b> ini beradi — <b>${fmt(gs)} so‘m</b>`
+  :`50% guruhidan keyingi <b>${grp.length} ta korxona</b> yana <b>${pc(sh)}</b> beradi — <b>${fmt(gs)} so‘m</b>; `+
+   `50% guruhi bilan birga tushumning <b>${pc((gs+sumG('50'))/D.tot)}</b> i`;
+ // Chiziq: 3 ta yaxlit bo'lak (50% guruh / 80% guruh / qolganlar) — korxonalarga bo'linmaydi
+ S.innerHTML=['50','80','20'].map(g=>`<i title="${G[g].t}: ${fmt(sumG(g))} so‘m" style="width:${100*sumG(g)/D.tot}%;background:${G[g].c};`+
+   `opacity:${g===FG||g==='20'?1:.35}"></i>`).join('');
+ const mx=grp.length?grp[0].v:1;
+ L.innerHTML='<div class="fleg">'+['50','80','20'].map(g=>`<span${g===FG?' style="color:var(--ink);font-weight:600"':''}><i style="background:${G[g].c}${g==='20'?';box-shadow:inset 0 0 0 1px var(--line)':''}"></i>`+
+   `${G[g].t}: ${cntG(g)} ta — ${fmt(sumG(g))} so‘m (${pc(sumG(g)/D.tot)})</span>`).join('')+
+  `<span><i style="background:var(--r)"></i>Дармоедлар: ${D.dm.length} ta</span></div>`+
+  (grp.length?'<div class="frow hd"><span>#</span><span>Korxona</span><span></span><span style="text-align:right">Summa</span><span style="text-align:right">Ulushi</span><span style="text-align:right">Jami</span></div>'+
+  grp.map(x=>`<div class="frow"><span class="mut">${x.n}</span><span class="nm" title="${E(x.name)}">${E(x.name)}<small>${E(x.staff)}</small></span>`+
+    `<span class="bt"><i style="width:${100*x.v/mx}%;background:${G[FG].c}"></i></span><span class="sm">${fmt(x.v)}</span><span class="pc">${pc(x.v/D.tot)}</span>`+
+    `<span class="cu">${pc(x.cu/D.tot)}</span></div>`).join(''):'')}
+$$('.ft').forEach(b=>b.onclick=()=>{FG=b.dataset.g;ss.set('fin_g',FG);finRender()});
+finRender();
 let lastAct=/[?&]auto=1/.test(location.search)?0:Date.now();
 ['mousemove','mousedown','keydown','scroll','touchstart'].forEach(ev=>addEventListener(ev,()=>{lastAct=Date.now()},{passive:true}));
 setInterval(()=>{if(document.querySelector('dialog[open],[contenteditable=true]')||!menu.hidden||!pick.hidden||Date.now()-lastAct<110000)return;
@@ -3471,6 +4085,31 @@ def rating_norm(r):
     return m.group(1) + (f" - {m.group(2)}" if m.group(2) else "")
 
 
+DM_WORDS = ("dm", "дармоед", "дармойд", "дармоэд", "darmoed", "darmaid", "darmoyd", "darmoid")
+
+
+def contract_norm(v):
+    """Шартнома суммаси: '1 500 000' / '1,500,000 so'm' -> '1500000'; 'дармоед' -> 'dm'; bo'sh -> ''.
+    Noto'g'ri bo'lsa None."""
+    s = " ".join(str(v or "").split()).lower()
+    if not s:
+        return ""
+    if s in DM_WORDS:
+        return "dm"
+    s = re.sub(r"[.,]\d{1,2}$", "", s.replace("so'm", "").replace("сўм", "").replace("сум", "").strip())
+    d = "".join(ch for ch in s if ch.isdigit())
+    if not d or len(d) > 13:
+        return None
+    return str(int(d))
+
+
+def contract_text(v):
+    """Jadvalda ko'rinishi: 1 500 000 / Дармоед / ''."""
+    if v == "dm":
+        return "Дармоед"
+    return f"{int(v):,}".replace(",", " ") if v and v.isdigit() else ""
+
+
 def render_matrix(nav, flash=""):
     """nav — tepada tanlangan oy (topshirish oyi). Jadval esa bir oy oldingi davr hisobotlari:
     masalan, tepada Oktyabr bo'lsa — Sentyabr hisobotlari (oktyabrda sentyabr uchun topshiriladi)."""
@@ -3525,15 +4164,28 @@ def render_matrix(nav, flash=""):
         g, gtxt = rating_grade(c.get("rating"))
         rt_td = (f'<td class="ed rt g{g}" data-f="rating" title="soliq.uz reytingi — hodim kabinetga kirganda o‘zi yangilanadi, '
                  f'yoki bosib yozing (masalan: C - 34)">{esc(c.get("rating") or "")}</td>')
+        mn = c.get("muno")
+        if mn is None:
+            mu_td = ('<td class="ro mu" title="my.soliq.uz «Муносабатлар» — hodim shu korxona kabinetiga kirganda '
+                     'o‘zi yoziladi">—</td>')
+        else:
+            mts = (c.get("muno_ts") or "")[:16].replace("T", " ")
+            mdet = c.get("muno_det") or ""
+            mu_td = (f'<td class="ro mu {"r" if mn else "g"}" title="{esc((mdet + " · " if mdet else "") + "tekshirildi: " + mts)}">'
+                     + (f'✉ {mn} <span>ta yangi</span>' if mn else 'yangi yo‘q')
+                     + (f'<div class="sub">{esc(mdet)}</div>' if mn and mdet else "") + '</td>')
         key = f'{c["name"] or ""} {c["inn"]} {c.get("activity") or ""} {r["staff"]} {c.get("note") or ""}'.lower()
         gone = c.get("active", 1) not in (1, None)
+        cv = c.get("contract") or ""
         body.append(
-            f'<tr{" class=gone" if gone else ""} data-k="{esc(key)}" data-s="{esc(r["staff"] or "—")}" '
+            f'<tr{" class=gone" if gone else ""} data-k="{esc(key)}" data-s="{esc(r["staff"] or "—")}" data-cs="{esc(cv)}" '
             f'data-m="{1 if miss else 0}" data-inn="{esc(c["inn"])}" data-name="{esc(c["name"] or c["inn"])}">'
             f'<td class="n" title="Bosing — tanlash, so‘ng № ustidagi ▲/▼ bilan suring"><span class="nn">{i}</span></td><td class="co ed" data-f="name">{esc(c["name"] or "")}</td>'
-            f'<td class="ed" data-f="activity">{esc(c.get("activity") or "")}</td><td class="ro">{esc(c["inn"])}</td>{rt_td}{ctl_td}'
+            f'{mu_td}<td class="ro">{esc(c["inn"])}</td>{rt_td}{ctl_td}'
             f'{staff_td}<td class="ed" data-f="c1">{esc(c.get("c1") or "")}</td>{rp_td}{"".join(tds)}'
             f'<td class="ed" data-f="note" style="min-width:160px">{esc(c.get("note") or "")}</td>'
+            f'<td class="pk cs{" dm" if cv == "dm" else ""}" data-f="contract" data-v="{esc(cv)}" '
+            f'title="Bosing — oylik shartnoma summasini yozing yoki «Дармоед» ni tanlang">{esc(contract_text(cv))}</td>'
             f'<td class="del"><button type="button" class="edt" title="Tahrirlash: nomi, hodim, soliq turlari…" '
             f'aria-label="Tahrirlash">✎</button><form class="hide" method="post" action="/dashboard/company">'
             f'<input type="hidden" name="inn" value="{esc(c["inn"])}"><input type="hidden" name="act" value="hide">'
@@ -3591,7 +4243,8 @@ def render_matrix(nav, flash=""):
     picks = {"control": ctl_pick + [("", "— yo‘q")],
              "staff": staff_pick + [("", "— biriktirilmagan")],
              "regime": [(x, x) for x in REGIMES] + [("", "— bo‘sh")],
-             "perk": [(x, x) for x in PERKS] + [("", "— bo‘sh")]}
+             "perk": [(x, x) for x in PERKS] + [("", "— bo‘sh")],
+             "contract": [("dm", "Дармоед"), ("", "— bo‘sh")]}
     picks_js = json.dumps(picks).replace("<", "\\u003c")
     cos_js = json.dumps(cos, ensure_ascii=False).replace("<", "\\u003c")
     edit_taxes = "".join(f'<label><input type="checkbox" value="{k}"> {esc(x)}</label>' for k, _n, x in TAXES)
@@ -3620,8 +4273,22 @@ def render_matrix(nav, flash=""):
 <p class="sub" style="margin:10px 4px 0">{period_label(nav)} oyida topshiriladigan <b>{period_label(per)}</b> davri hisobotlari ·
 muddat taxminan {due:%d.%m.%Y} gacha ·
 hodimlar soliq.uz da “Отправить” bosgach katak o‘zi to‘ladi</p>
-<h2>Hodimlar bo‘yicha</h2>
-<div class="staff">{staff_cards or '<div class="sub">Ma’lumot yo‘q</div>'}</div>
+<div class="secbar"><button type="button" class="sbtn" data-sec="fin">{ic("chart")}Moliya <b id="finTot"></b></button>
+<button type="button" class="sbtn" data-sec="stf">{ic("users")}Hodimlar · {sum(1 for v in by.values() if v["need"])}</button></div>
+<section id="sec-fin" class="sec" hidden>
+<div class="kpis fk">
+<div class="kpi glass a"><span>Umumiy oylik tushum, so‘m</span><b id="fSum" style="white-space:nowrap">0</b><span class="sub" id="fSumS"></span></div>
+<div class="kpi glass g"><span>To‘layotgan korxonalar</span><b id="fPay">0</b></div>
+<div class="kpi glass r"><span>Дармоедлар</span><b id="fDm">0</b></div>
+<div class="kpi glass o"><span>Summa yozilmagan</span><b id="fNone">0</b></div>
+</div>
+<div class="ftabs"><button type="button" class="ft on" data-g="50">Tushumning 50% i</button>
+<button type="button" class="ft" data-g="80">Tushumning 80% i</button>
+<button type="button" class="ft" data-g="dm">Дармоедлар</button></div>
+<div class="card glass fbox"><div id="fHead" class="fhead"></div><div id="fStrip" class="fstrip"></div><div id="fList"></div></div>
+</section>
+<section id="sec-stf" class="sec" hidden>
+<div class="staff">{staff_cards or '<div class="sub">Ma’lumot yo‘q</div>'}</div></section>
 <div class="tabs glass"><button class="tab on" data-t="sheet">Jadval (Excel) · <span id="shown">{len(m['rows'])}</span></button>
 <button class="tab" data-t="log">Bot olgan ma’lumotlar · {len(reps)}</button></div>
 <div class="tools"><input type="search" id="q" placeholder="Qidirish: nom, INN, faoliyat, hodim, izoh…">
@@ -3632,9 +4299,10 @@ hodimlar soliq.uz da “Отправить” bosgach katak o‘zi to‘ladi</p>
 Soliq katagini bosing — soliq.uz dan kelgan hamma ma’lumot va o‘zgartirish. Yashil — topshirilgan, sariq — tekshiruvda,
 to‘q sariq — kech, qizil — xato, qizil ramka — qarz.</p>
 <div class="card glass"><table class="sheet"><thead><tr><th class="l nh">{mv_btns}№</th><th class="co l">Наименование организации</th>
-<th class="l">Вид деятельности</th><th class="l">ИНН</th><th class="l">Рейтинг</th><th class="l" title="Korxona ishini nazorat qiluvchi (ZAM yoki soliq maslahatchisi)">Контроль</th><th class="l">Ходимлар</th><th class="l">1C</th>
+<th class="l" title="my.soliq.uz → Муносабатлар: soliq organidan kelgan o‘qilmagan xabarlar (xabarnoma, talabnoma, xat…)">Муносабатлар</th><th class="l">ИНН</th><th class="l">Рейтинг</th><th class="l" title="Korxona ishini nazorat qiluvchi (ZAM yoki soliq maslahatchisi)">Контроль</th><th class="l">Ходимлар</th><th class="l">1C</th>
 <th class="l">Солиқ режими</th><th class="l">Период</th>{head}
-{'<th class="l">Бошқа ҳисоботлар</th>' if m['other'] else ''}<th class="l">Изоҳ</th><th></th></tr></thead>
+{'<th class="l">Бошқа ҳисоботлар</th>' if m['other'] else ''}<th class="l">Изоҳ</th>
+<th class="l" title="Korxona oyiga qancha to‘laydi (so‘m) yoki «Дармоед». Moliya bo‘limi shundan hisoblanadi">Шартнома суммаси</th><th></th></tr></thead>
 <tbody>{''.join(body) or '<tr><td colspan="24" class="mut">Korxonalar yo‘q — “+ Mijoz” tugmasini bosing</td></tr>'}</tbody></table></div>
 </div>
 <div id="pane-log" class="pane" hidden>
@@ -3712,17 +4380,18 @@ def matrix_csv(nav, kind=""):
                                    + [d.get(f) for f in LOG_FIELDS]))
         return "﻿" + "\r\n".join(lines) + "\r\n"
     m = period_matrix(per)
-    lines = [_csv_line(["№", "Наименование организации", "Вид деятельности", "ИНН", "Рейтинг", "Контроль", "Ходимлар", "1C",
+    lines = [_csv_line(["№", "Наименование организации", "Муносабатлар (o‘qilmagan)", "Вид деятельности", "ИНН", "Рейтинг", "Контроль", "Ходимлар", "1C",
                         "Солиқ режими", "Период"]
-                       + [x for _k, _n, x in TAXES] + ["Изоҳ"])]
+                       + [x for _k, _n, x in TAXES] + ["Изоҳ", "Шартнома суммаси"])]
     for i, r in enumerate(m["rows"], 1):
         c = r["c"]
         vals = []
         for k, _n, _x in TAXES:
             ce = r["cells"][k]
             vals.append(ce.get("detail") if ce["st"] == "note" else ("йук" if ce.get("never") else WORDS.get(ce["st"], "")))
-        lines.append(_csv_line([i, c["name"], c.get("activity"), c["inn"], c.get("rating"), emp_name(c["control"]) if c.get("control") else "", r["staff"], c.get("c1"),
-                                c.get("regime"), period_label(per)] + vals + [c.get("note")]))
+        lines.append(_csv_line([i, c["name"], "" if c.get("muno") is None else c.get("muno"), c.get("activity"), c["inn"], c.get("rating"), emp_name(c["control"]) if c.get("control") else "", r["staff"], c.get("c1"),
+                                c.get("regime"), period_label(per)] + vals
+                               + [c.get("note"), "Дармоед" if c.get("contract") == "dm" else (c.get("contract") or "")]))
     return "﻿" + "\r\n".join(lines) + "\r\n"
 
 
@@ -3806,6 +4475,15 @@ def matrix_api(f):
             _PERF["t"] = 0.0
         q("UPDATE companies SET staff=? WHERE inn=?", (emp(uid)["name"] if uid else "", inn))
         return {"ok": True, "reload": True}
+    if kind == "co" and f.get("field") == "contract":
+        val = contract_norm(v)
+        if val is None:
+            return {"ok": False, "error": "Summani raqam bilan yozing (masalan: 1 500 000) yoki «Дармоед» ni tanlang"}
+        if not q("SELECT 1 FROM companies WHERE inn=?", (inn,), one=True):
+            return {"ok": False, "error": "Korxona topilmadi — sahifani yangilang"}
+        q("UPDATE companies SET contract=? WHERE inn=?", (val, inn))
+        log("CONTRACT", inn, val)
+        return {"ok": True, "text": contract_text(val), "v": val}
     if kind == "co":
         field = f.get("field", "")
         if field not in CO_FIELDS:
@@ -4176,6 +4854,22 @@ class Handler(BaseHTTPRequestHandler):
             eps = body.get("endpoints")
             if isinstance(eps, list) and eps:      # yangi kabinet API manzillari (reytingni avtomatlashtirish uchun)
                 log("RATING ENDPOINTS", json.dumps([str(x)[:150] for x in eps[:60]], ensure_ascii=False))
+            return self._out(200, {"ok": True})
+        if self.path == "/api/muno":
+            # my.soliq.uz "Муносабатлар" menyusidagi o'qilmagan xabarlar soni (hodimlar skripti yuboradi)
+            if not e:
+                return self._out(401, {"error": "bad key"})
+            inn = "".join(ch for ch in str(body.get("inn") or "") if ch.isdigit())
+            try:
+                cnt = max(0, min(int(body.get("count")), 9999))
+            except (TypeError, ValueError):
+                return self._out(400, {"error": "bad count"})
+            if len(inn) in (9, 14):
+                det = body.get("det")
+                if cnt == 0:
+                    det = ""
+                q("UPDATE companies SET muno=?, muno_ts=?, muno_det=COALESCE(?, muno_det) WHERE inn=?",
+                  (cnt, now().isoformat(), None if det is None else " ".join(str(det).split())[:300], inn))
             return self._out(200, {"ok": True})
         if self.path == "/api/report":
             if not e:

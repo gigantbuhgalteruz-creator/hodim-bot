@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soliq.uz → Hodim bot: hisobotlar
 // @namespace    soliq-telegram
-// @version      5.4
+// @version      5.6
 // @description  Hodim soliq.uz kabinetida ishlayotganda hisobotlar jurnalini fonda tekshiradi va yangi/o'zgargan hisobotlarni bot serveriga yuboradi (bot ularni faqat ownerga jo'natadi).
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -222,12 +222,83 @@
         .catch(e => { delete sentRating[inn]; ratingDiag += ' · yuborishda xato: ' + e.message; });
     }
   }
+  // ====== "Муносабатлар" (soliq organi bilan munosabatlar) — tepadagi menyudagi o'qilmagan xabarlar soni ======
+  // my.soliq.uz tepasidagi "Муносабатлар [1]" belgisi o'qiladi. Belgi yo'q bo'lsa — 0 (yangi xabar yo'q).
+  // Munosabatlar sahifasining o'zida chap ro'yxatdan qaysi bo'limda o'qilmagani borligi ham olinadi (masalan "Хабарномалар: 1").
+  const MUNO_LABEL = /^(Муносабатлар|Munosabatlar|Взаимоотношения)$/i;
+  const MUNO_WITH_N = /^(?:Муносабатлар|Munosabatlar|Взаимоотношения)\s*(\d{1,4})?$/i;
+  let sentMuno = '', munoDiag = 'hali tekshirilmadi', munoProbed = false;
+  const norm = s => clean((s || '').replace(/[​-‍⁠﻿­]/g, ''));
+  const spaced = el => {                         // ichki elementlar matni orasiga bo'sh joy ("Муносабатлар" "1")
+    const out = [], w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) out.push(w.currentNode.nodeValue);
+    return norm(out.join(' '));
+  };
+  function findMuno() {
+    // matn bo'laklari bo'yicha: "Муносабатлар" so'zi qaysi element ichida bo'lsa ham (raqam bilan yonma-yon bo'lsa ham) topiladi
+    let count = null;
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) {
+      if (!MUNO_LABEL.test(norm(w.currentNode.nodeValue))) continue;
+      let n = 0, up = w.currentNode.parentElement;
+      for (let i = 0; i < 5 && up; i++, up = up.parentElement) {   // belgi (raqam) yonidagi/ota elementda bo'lishi mumkin
+        const m = spaced(up).match(MUNO_WITH_N);
+        if (!m) break;
+        if (m[1]) n = +m[1];
+      }
+      count = Math.max(count || 0, n);
+    }
+    return count;
+  }
+  function probeMuno() {
+    // topilmasa — "муносаб…" so'zi bor menyu bo'laklarini (faqat shularni) serverga bir marta ko'rsatamiz
+    if (munoProbed) return;
+    munoProbed = true;
+    const seen = [], w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (w.nextNode() && seen.length < 6) {
+      const v = w.currentNode.nodeValue || '';
+      if (!/муносаб|munosab|взаимоотнош/i.test(v)) continue;
+      const p = w.currentNode.parentElement, pp = p && p.parentElement;
+      seen.push(JSON.stringify(v).slice(0, 80) + ' @ ' + ((pp || p || {}).outerHTML || '').replace(/\s+/g, ' ').slice(0, 300));
+    }
+    post('/api/rating', { probe: { where: 'muno', url: location.pathname, samples: seen.join(' || ') || '(hech narsa)' } }).catch(() => {});
+  }
+  function munoDetails() {
+    // chap ro'yxat: "Хабарномалар 1 | 190" — birinchi raqam o'qilmaganlar
+    const det = {};
+    document.querySelectorAll('a, li, div, button').forEach(el => {
+      if (el.children.length > 8) return;
+      const m = spaced(el).match(/^([^\d|]{3,40}?)\s*(\d{1,4})(?:\s*\|\s*|\s+)(\d{1,6})$/);
+      if (m && +m[2] > 0) det[m[1].trim()] = +m[2];
+    });
+    return Object.entries(det).map(([k, v]) => k + ': ' + v).join(', ').slice(0, 300);
+  }
+  function munoTick() {
+    if (!KEY || !onNew) return;
+    const count = findMuno();
+    const inn = (document.body.textContent.match(/(?:СТИР|STIR|ИНН|INN)\s*:?\s*(\d{9})(?!\d)/i) || [])[1]
+                || Object.keys(findRatings())[0];          // reyting yonidagi STIR (reyting shu yo'l bilan topiladi)
+    if (count === null) { munoDiag = 'sahifada "Муносабатлар" menyusi topilmadi (serverga ko\'rsatildi)'; probeMuno(); return; }
+    if (!inn) { munoDiag = 'korxona STIR raqami topilmadi'; return; }
+    const onPage = /муносабатлар|munosabatlar|взаимоотношен/i.test(document.title + ' ' + clean((document.querySelector('h1') || {}).textContent));
+    const det = count > 0 && onPage ? munoDetails() : '';
+    munoDiag = inn + ' → ' + (count ? count + ' ta o\'qilmagan xabar' : 'yangi xabar yo\'q') + (det ? ' (' + det + ')' : '');
+    const sig = inn + '|' + count + '|' + det;
+    if (sig === sentMuno) return;
+    sentMuno = sig;
+    post('/api/muno', { inn, count, det: onPage ? det : null })
+      .then(() => { munoDiag += ' · serverga yuborildi ✔'; })
+      .catch(e => { sentMuno = ''; munoDiag += ' · yuborishda xato: ' + e.message; });
+  }
+
   GM_registerMenuCommand('⭐ Reytingni tekshirish', () => {
-    ratingTick(true);
-    setTimeout(() => alert(`Skript: v${GM_info.script.version}\nServer: ${serverUrl}\nReyting: ${ratingDiag}`), 1500);
+    ratingTick(true); munoTick();
+    setTimeout(() => alert(`Skript: v${GM_info.script.version}\nServer: ${serverUrl}\nReyting: ${ratingDiag}\nМуносабатлар: ${munoDiag}`), 1500);
   });
   setTimeout(ratingTick, 3000);
   setInterval(ratingTick, 15000);
+  setTimeout(munoTick, 6000);          // menyudagi raqam sahifa yuklangach chiqadi — biroz kutamiz
+  setInterval(munoTick, 15000);
 
   // (4.3 da sinaldi: yangi kabinet API si alohida kirish tokenini talab qiladi va faqat o'sha paytda kirilgan
   //  korxonaning reytingini beradi — eski kabinetdan avtomatik olib bo'lmaydi. Reyting sahifadan o'qiladi.)
